@@ -933,7 +933,8 @@ internal fun buildDownloadItemFromStream(
     val initialTotalBytes: Long?
 
     if (directUrl != null) {
-        if (!directUrl.isSupportedDownloadUrl()) {
+        // A ClearKey file would be stored encrypted, with no keys to play it back.
+        if (!directUrl.isSupportedDownloadUrl() || stream.behaviorHints.clearKeys != null) {
             return StreamDownloadBuildResult.Failure(DownloadEnqueueResult.UnsupportedFormat)
         }
         torrentInfoHash = null
