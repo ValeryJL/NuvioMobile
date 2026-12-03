@@ -618,7 +618,9 @@ object TraktProgressRepository {
         val normalizedOptimistic = optimistic.normalizedCompletion()
         val remoteNewEnough = normalizedRemote.lastUpdatedEpochMs >= normalizedOptimistic.lastUpdatedEpochMs - 60_000L
         if (normalizedOptimistic.isEffectivelyCompleted) {
-            return normalizedRemote.isEffectivelyCompleted && remoteNewEnough
+            return normalizedRemote.isEffectivelyCompleted &&
+                normalizedRemote.source != WatchProgressSourceTraktPlayback &&
+                remoteNewEnough
         }
 
         val closeEnough = abs(normalizedRemote.progressFraction - normalizedOptimistic.progressFraction) <= 0.03f

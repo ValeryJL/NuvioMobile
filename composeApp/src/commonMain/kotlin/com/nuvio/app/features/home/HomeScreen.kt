@@ -652,11 +652,7 @@ fun HomeScreen(
         cwCacheGeneration,
     ) { active ->
         if (!active || preparedProjectionGeneration != cachedProjectionGeneration) return@ScreenActivityEffect
-        val isOfflineWithLocalSeeds = (
-            networkStatusUiState.condition == NetworkCondition.NoInternet ||
-                networkStatusUiState.condition == NetworkCondition.ServersUnreachable
-            ) &&
-            completedSeriesCandidates.isNotEmpty() &&
+        val hasLocalSeedsReady = completedSeriesCandidates.isNotEmpty() &&
             (progressProviderOwnsCompletedHistory || watchedUiState.isLoaded)
         if (
             !isHomeNextUpSeedSourceLoaded(
@@ -664,7 +660,7 @@ fun HomeScreen(
                 hasLoadedRemoteProgress = watchProgressUiState.hasLoadedRemoteProgress,
                 hasLoadedWatchedItems = watchedUiState.isLoaded,
                 hasLoadedRemoteWatchedItems = watchedUiState.hasLoadedRemoteItems,
-                isOfflineWithLocalSeeds = isOfflineWithLocalSeeds,
+                isOfflineWithLocalSeeds = hasLocalSeedsReady,
             )
         ) {
             return@ScreenActivityEffect

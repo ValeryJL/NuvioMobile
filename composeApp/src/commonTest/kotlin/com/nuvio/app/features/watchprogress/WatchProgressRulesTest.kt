@@ -407,6 +407,30 @@ class WatchProgressRulesTest {
     }
 
     @Test
+    fun `completed Trakt history always wins over completed Trakt playback`() {
+        val watched = entry(
+            videoId = "show:1:4",
+            parentMetaId = "show",
+            seasonNumber = 1,
+            episodeNumber = 4,
+            lastUpdatedEpochMs = 2_000L,
+            isCompleted = true,
+            progressPercent = 100f,
+            source = WatchProgressSourceTraktHistory,
+        )
+        val olderWatched = watched.copy(lastUpdatedEpochMs = 1_000L)
+        val completedPlayback = watched.copy(
+            lastUpdatedEpochMs = 5_000L,
+            isCompleted = true,
+            progressPercent = 92f,
+            source = WatchProgressSourceTraktPlayback,
+        )
+
+        assertTrue(shouldReplaceProgressSnapshotEntry(existing = completedPlayback, candidate = olderWatched))
+        assertFalse(shouldReplaceProgressSnapshotEntry(existing = olderWatched, candidate = completedPlayback))
+    }
+
+    @Test
     fun `completed progress does not cascade when provider owns watched projection`() {
         val completed = entry(
             videoId = "movie-complete",

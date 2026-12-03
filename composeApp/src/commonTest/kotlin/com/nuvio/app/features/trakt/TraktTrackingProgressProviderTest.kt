@@ -29,12 +29,12 @@ class TraktTrackingProgressProviderTest {
     @Test
     fun `optimistic playback next up seed obeys provider threshold and freshness`() {
         val now = 1_000_000L
-        val recent = entry(progressPercent = 95f, lastUpdatedEpochMs = now - 1_000L)
+        val recent = entry(progressPercent = 90f, lastUpdatedEpochMs = now - 1_000L)
 
         assertTrue(TraktTrackingProgressProvider.shouldUseAsNextUpSeed(recent, now))
         assertFalse(
             TraktTrackingProgressProvider.shouldUseAsNextUpSeed(
-                recent.copy(progressPercent = 94f),
+                recent.copy(progressPercent = 89f),
                 now,
             ),
         )

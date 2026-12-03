@@ -178,6 +178,18 @@ internal fun shouldReplaceProgressSnapshotEntry(
             inProgressEntry.lastUpdatedEpochMs >= completedEntry.lastUpdatedEpochMs - WatchProgressSnapshotConflictToleranceMs
         return if (candidateInProgress) inProgressIsCurrentEnough else !inProgressIsCurrentEnough
     }
+    if (!existingInProgress && !candidateInProgress) {
+        val existingIsAuthoritativeHistory = normalizedExisting.source == WatchProgressSourceTraktHistory ||
+            normalizedExisting.source == WatchProgressSourceTraktShowProgress
+        val candidateIsAuthoritativeHistory = normalizedCandidate.source == WatchProgressSourceTraktHistory ||
+            normalizedCandidate.source == WatchProgressSourceTraktShowProgress
+        if (candidateIsAuthoritativeHistory && normalizedExisting.source == WatchProgressSourceTraktPlayback) {
+            return true
+        }
+        if (existingIsAuthoritativeHistory && normalizedCandidate.source == WatchProgressSourceTraktPlayback) {
+            return false
+        }
+    }
     return normalizedCandidate.lastUpdatedEpochMs > normalizedExisting.lastUpdatedEpochMs
 }
 

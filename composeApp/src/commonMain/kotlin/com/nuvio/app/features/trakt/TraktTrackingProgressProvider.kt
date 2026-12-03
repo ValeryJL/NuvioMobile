@@ -148,4 +148,4 @@ object TraktTrackingProgressProvider : TrackingProgressProvider {
 
 private const val MILLIS_PER_DAY = 24L * 60L * 60L * 1_000L
 private const val OPTIMISTIC_NEXT_UP_SEED_WINDOW_MS = 3L * 60L * 1_000L
-private const val TRAKT_PLAYBACK_NEXT_UP_SEED_PERCENT_THRESHOLD = 95f
+private const val TRAKT_PLAYBACK_NEXT_UP_SEED_PERCENT_THRESHOLD = 90f
