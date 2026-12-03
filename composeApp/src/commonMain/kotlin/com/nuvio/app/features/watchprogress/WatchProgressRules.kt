@@ -23,6 +23,7 @@ internal data class StoredWatchProgressPayload(
     val deltaCursorEventId: Long = 0L,
     val deltaInitialized: Boolean = false,
     val dirtyProgressKeys: Set<String> = emptySet(),
+    val offlineProviderEntries: List<WatchProgressEntry> = emptyList(),
 )
 
 internal object WatchProgressCodec {
@@ -42,11 +43,17 @@ internal object WatchProgressCodec {
                     .newestByProgressKey()
                     .values
                     .sortedWith(watchProgressEntryFreshnessComparator.reversed())
+                val migratedOfflineProviderEntries = storedPayload.offlineProviderEntries
+                    .map { entry -> entry.normalizedCompletion().withResolvedProgressKey() }
+                    .newestByProgressKey()
+                    .values
+                    .sortedWith(watchProgressEntryFreshnessComparator.reversed())
                 storedPayload.copy(
                     entries = migratedEntries,
                     dirtyProgressKeys = storedPayload.dirtyProgressKeys.intersect(
                         migratedEntries.mapTo(mutableSetOf()) { entry -> entry.resolvedProgressKey() },
                     ),
+                    offlineProviderEntries = migratedOfflineProviderEntries,
                 )
             }
         }.getOrDefault(StoredWatchProgressPayload())
@@ -65,6 +72,7 @@ internal object WatchProgressCodec {
         deltaCursorEventId: Long,
         deltaInitialized: Boolean,
         dirtyProgressKeys: Set<String> = emptySet(),
+        offlineProviderEntries: Collection<WatchProgressEntry> = emptyList(),
     ): String =
         json.encodeToString(
             StoredWatchProgressPayload(
@@ -76,6 +84,10 @@ internal object WatchProgressCodec {
                 deltaCursorEventId = deltaCursorEventId,
                 deltaInitialized = deltaInitialized,
                 dirtyProgressKeys = dirtyProgressKeys,
+                offlineProviderEntries = offlineProviderEntries
+                    .newestByProgressKey()
+                    .values
+                    .sortedWith(watchProgressEntryFreshnessComparator.reversed()),
             ),
         )
 }

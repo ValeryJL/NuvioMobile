@@ -12,6 +12,7 @@ import com.nuvio.app.features.watchprogress.WatchProgressSourceTraktHistory
 import com.nuvio.app.features.watchprogress.WatchProgressSourceTraktPlayback
 import com.nuvio.app.features.watchprogress.WatchProgressSourceTraktShowProgress
 import com.nuvio.app.features.watchprogress.buildPlaybackVideoId
+import com.nuvio.app.features.watchprogress.resolvedProgressKey
 import com.nuvio.app.features.watchprogress.shouldReplaceProgressSnapshotEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -534,11 +535,29 @@ object TraktProgressRepository {
         return mergeNewestByVideoId(entries + optimisticEntries)
     }
 
+    internal fun hasOptimisticProgressFor(entry: WatchProgressEntry): Boolean {
+        val current = optimisticProgress.value
+        if (current.isEmpty()) return false
+        val targetKey = entry.resolvedProgressKey()
+        return current.values.any { optimistic ->
+            optimistic.progress.videoId == entry.videoId ||
+                optimistic.progress.resolvedProgressKey() == targetKey
+        }
+    }
+
+    private fun shouldExpireOptimisticEntries(): Boolean {
+        val state = _uiState.value
+        return state.hasLoadedRemoteProgress && state.errorMessage == null
+    }
+
     private fun activeOptimisticEntries(
         now: Long = TraktPlatformClock.nowEpochMs(),
     ): List<WatchProgressEntry> {
         val current = optimisticProgress.value
         if (current.isEmpty()) return emptyList()
+        if (!shouldExpireOptimisticEntries()) {
+            return current.values.map { it.progress }
+        }
         val active = current.filterValues { entry -> entry.expiresAtMs > now }
         if (active.size != current.size) {
             optimisticProgress.value = active
@@ -548,10 +567,13 @@ object TraktProgressRepository {
 
     private fun putOptimisticProgress(entry: WatchProgressEntry) {
         val now = TraktPlatformClock.nowEpochMs()
+        val expireStale = shouldExpireOptimisticEntries()
         optimisticProgress.update { current ->
-            val active = current
-                .filterValues { optimistic -> optimistic.expiresAtMs > now }
-                .toMutableMap()
+            val active = if (expireStale) {
+                current.filterValues { optimistic -> optimistic.expiresAtMs > now }.toMutableMap()
+            } else {
+                current.toMutableMap()
+            }
             val existing = active[entry.videoId]?.progress
             if (existing == null || shouldReplaceProgressSnapshotEntry(existing = existing, candidate = entry)) {
                 active[entry.videoId] = OptimisticProgressEntry(
@@ -575,9 +597,10 @@ object TraktProgressRepository {
         if (remoteEntries.isEmpty() || optimisticProgress.value.isEmpty()) return
         val remoteByVideoId = remoteEntries.associateBy { it.videoId }
         val now = TraktPlatformClock.nowEpochMs()
+        val expireStale = shouldExpireOptimisticEntries()
         optimisticProgress.update { current ->
             current.filter { (videoId, optimistic) ->
-                if (optimistic.expiresAtMs <= now) return@filter false
+                if (expireStale && optimistic.expiresAtMs <= now) return@filter false
                 val remoteEntry = remoteByVideoId[videoId] ?: return@filter true
                 !remoteConfirmsOptimisticEntry(
                     remote = remoteEntry,
@@ -603,7 +626,12 @@ object TraktProgressRepository {
     }
 
     fun applyOptimisticProgress(entry: WatchProgressEntry) {
+        TraktAuthRepository.ensureLoaded()
         if (!TraktAuthRepository.isAuthenticated.value) return
+        seedOfflineOptimisticProgress(entry)
+    }
+
+    internal fun seedOfflineOptimisticProgress(entry: WatchProgressEntry) {
         val normalizedEntry = entry.normalizedCompletion()
         putOptimisticProgress(normalizedEntry)
         if (normalizedEntry.isCompleted && normalizedEntry.seasonNumber != null && normalizedEntry.episodeNumber != null) {

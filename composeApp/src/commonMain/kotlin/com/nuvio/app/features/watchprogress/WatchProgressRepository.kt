@@ -25,6 +25,7 @@ import com.nuvio.app.features.tracking.WatchProgressSource
 import com.nuvio.app.features.tracking.effectiveWatchProgressSource
 import com.nuvio.app.features.tracking.providerId
 import com.nuvio.app.features.trakt.TraktSettingsRepository
+import com.nuvio.app.features.watched.WatchedItem
 import com.nuvio.app.features.watching.application.WatchingActions
 import com.nuvio.app.features.watching.sync.ProgressDeltaEvent
 import com.nuvio.app.features.watching.sync.ProgressSyncRecord
@@ -79,6 +80,7 @@ private data class PendingWatchProgressPayload(
     val deltaCursorEventId: Long,
     val deltaInitialized: Boolean,
     val dirtyProgressKeys: Set<String>,
+    val offlineProviderEntries: List<WatchProgressEntry> = emptyList(),
 )
 
 private data class MetadataProviderReadiness(
@@ -282,6 +284,7 @@ object WatchProgressRepository {
     private val entriesLock = SynchronizedObject()
     private var entriesByProgressKey: MutableMap<String, WatchProgressEntry> = mutableMapOf()
     private var dirtyProgressKeys: MutableSet<String> = mutableSetOf()
+    private var offlineProviderEntriesByKey: MutableMap<String, WatchProgressEntry> = mutableMapOf()
     private var metadataResolutionJob: Job? = null
     private val metadataResolutionRetryCoordinator = MetadataResolutionRetryCoordinator()
     private val metadataEnrichmentLock = SynchronizedObject()
@@ -355,6 +358,10 @@ object WatchProgressRepository {
         )
         loadFromDisk(profileId, preloaded)
         TrackingProviderRegistry.progressProviders().forEach(TrackingProgressProvider::onProfileChanged)
+        if (activeSource.providerId != null) {
+            replayOfflineProviderEntries()
+            publish()
+        }
     }
 
     fun clearLocalState() {
@@ -406,16 +413,21 @@ object WatchProgressRepository {
             deltaInitialized = pending.deltaInitialized
             replaceLocalEntries(pending.entries)
             replaceDirtyProgressKeys(pending.dirtyProgressKeys)
+            replaceOfflineProviderEntries(pending.offlineProviderEntries)
         } else if (storedPayload != null) {
             lastSuccessfulPushEpochMs = storedPayload.lastSuccessfulPushEpochMs
             deltaCursorEventId = storedPayload.deltaCursorEventId
             deltaInitialized = storedPayload.deltaInitialized
             replaceLocalEntries(storedPayload.entries)
             replaceDirtyProgressKeys(storedPayload.dirtyProgressKeys)
+            replaceOfflineProviderEntries(storedPayload.offlineProviderEntries)
         } else {
             lastSuccessfulPushEpochMs = 0L
             deltaCursorEventId = 0L
             deltaInitialized = false
+        }
+        if (activeSource.providerId != null) {
+            replayOfflineProviderEntries()
         }
         log.d {
             "Loaded watch progress for profile $profileId: entries=${localEntryCount()} " +
@@ -487,6 +499,9 @@ object WatchProgressRepository {
         cancelMetadataResolution(resetProviderHistory = false)
         providerMetadataOverlay.clear()
         activeProgressProvider()?.onActivated() ?: run { hasLoadedNuvioRemoteProgress = false }
+        if (activeSource.providerId != null) {
+            replayOfflineProviderEntries()
+        }
         publish()
         if (activeProgressProvider()?.providesCompleteMetadata != true) {
             resolveRemoteMetadata()
@@ -543,14 +558,23 @@ object WatchProgressRepository {
         }
         return try {
             provider.refresh(force = force, sourceChanged = sourceChanged)
+            val state = provider.snapshot()
+            val refreshed = state.hasLoadedRemoteProgress && state.errorMessage == null
+            if (
+                refreshed &&
+                isActiveOperation(profileId, operationGeneration) &&
+                activeSource.providerId == provider.providerId &&
+                reconcileOfflineProviderEntries(state.entries)
+            ) {
+                persist()
+            }
             if (
                 isActiveOperation(profileId, operationGeneration) &&
                 activeSource.providerId == provider.providerId
             ) {
                 publish()
             }
-            val state = provider.snapshot()
-            state.hasLoadedRemoteProgress && state.errorMessage == null
+            refreshed
         } catch (error: CancellationException) {
             throw error
         } catch (error: Throwable) {
@@ -1210,8 +1234,47 @@ object WatchProgressRepository {
         syncRemote: Boolean = true,
     ): Boolean {
         ensureLoaded()
-        upsert(session = session, snapshot = snapshot, persist = true, syncRemote = syncRemote)
+        upsert(session = session, snapshot = snapshot, persist = false, syncRemote = syncRemote)
+        persistSynchronously()
         return WatchProgressStorage.flushPendingWrites()
+    }
+
+    internal fun recordOfflineCompletedEpisodeSeed(item: WatchedItem) {
+        ensureLoaded()
+        val provider = activeProgressProvider() ?: return
+        val season = item.season ?: return
+        val episode = item.episode ?: return
+        val normalizedParent = provider.normalizeParentContentId(
+            parentContentId = item.id.trim(),
+            videoId = item.videoId,
+        )
+        if (normalizedParent.isBlank()) return
+        val resolvedVideoId = item.videoId?.trim()?.takeIf(String::isNotBlank)
+            ?: buildPlaybackVideoId(
+                parentMetaId = normalizedParent,
+                seasonNumber = season,
+                episodeNumber = episode,
+            )
+        val now = WatchProgressClock.nowEpochMs()
+        val seed = WatchProgressEntry(
+            contentType = item.type.ifBlank { "series" },
+            parentMetaId = normalizedParent,
+            parentMetaType = item.type.ifBlank { "series" },
+            videoId = resolvedVideoId,
+            title = item.name.ifBlank { normalizedParent },
+            poster = item.poster,
+            seasonNumber = season,
+            episodeNumber = episode,
+            lastPositionMs = 1L,
+            durationMs = 1L,
+            lastUpdatedEpochMs = now,
+            progressPercent = 100f,
+            isCompleted = true,
+        ).normalizedCompletion().withResolvedProgressKey()
+        upsertOfflineProviderEntry(seed)
+        provider.applyOptimisticProgress(seed)
+        publish()
+        persistSynchronously()
     }
 
     fun applyExternalProgress(entries: List<WatchProgressEntry>) {
@@ -1247,8 +1310,9 @@ object WatchProgressRepository {
                     (parentMetaId == null || entry.parentMetaId == parentMetaId)
             }
             val locallyRemovedEntries = removeStoredLocalEntries(entriesToRemove)
+            val offlineRemoved = removeOfflineProviderEntries(entriesToRemove)
             provider.applyOptimisticRemoval(entriesToRemove)
-            if (locallyRemovedEntries.isNotEmpty()) persist()
+            if (locallyRemovedEntries.isNotEmpty() || offlineRemoved) persist()
             publish()
             if (entriesToRemove.isNotEmpty()) {
                 syncScope.launch {
@@ -1297,8 +1361,9 @@ object WatchProgressRepository {
 
         activeProgressProvider()?.let { provider ->
             val locallyRemovedEntries = removeStoredLocalEntries(entriesToRemove)
+            val offlineRemoved = removeOfflineProviderEntries(entriesToRemove)
             provider.applyOptimisticRemoval(entriesToRemove)
-            if (locallyRemovedEntries.isNotEmpty()) persist()
+            if (locallyRemovedEntries.isNotEmpty() || offlineRemoved) persist()
             publish()
             syncScope.launch {
                 removeProviderProgress(provider, entriesToRemove, "remove playback progress")
@@ -1457,9 +1522,14 @@ object WatchProgressRepository {
         if (shouldMirrorToNuvio) {
             markProgressDirty(entry)
         }
-        progressProvider?.applyOptimisticProgress(entry)
+        if (progressProvider != null) {
+            upsertOfflineProviderEntry(entry)
+            progressProvider.applyOptimisticProgress(entry)
+        }
         publish()
-        if (persist) persist()
+        if (persist) {
+            if (entry.isCompleted) persistSynchronously() else persist()
+        }
         if (entry.needsRemoteMetadataEnrichment() && !isMetadataEnrichmentBackedOff(entry)) {
             resolveRemoteMetadata()
         }
@@ -1757,7 +1827,7 @@ object WatchProgressRepository {
         )
     }
 
-    private fun persist() {
+    private fun enqueuePendingPersist(): Pair<Int, PendingWatchProgressPayload> {
         val profileId = currentProfileId
         val snapshot = PendingWatchProgressPayload(
             entries = localEntriesSnapshot(),
@@ -1765,30 +1835,49 @@ object WatchProgressRepository {
             deltaCursorEventId = deltaCursorEventId,
             deltaInitialized = deltaInitialized,
             dirtyProgressKeys = dirtyProgressKeysSnapshot(),
+            offlineProviderEntries = offlineProviderEntriesSnapshot(),
         )
         val pending = synchronized(persistLock) {
             persistSequence += 1
             snapshot.copy(sequence = persistSequence).also { pendingPersists[profileId] = it }
         }
+        return profileId to pending
+    }
+
+    private fun commitPendingPersist(
+        profileId: Int,
+        pending: PendingWatchProgressPayload,
+    ) {
+        val payload = WatchProgressCodec.encodePayload(
+            entries = pending.entries,
+            lastSuccessfulPushEpochMs = pending.lastSuccessfulPushEpochMs,
+            deltaCursorEventId = pending.deltaCursorEventId,
+            deltaInitialized = pending.deltaInitialized,
+            dirtyProgressKeys = pending.dirtyProgressKeys,
+            offlineProviderEntries = pending.offlineProviderEntries,
+        )
+        synchronized(persistLock) {
+            if (pending.sequence <= persistedSequence) return@synchronized
+            persistedSequence = pending.sequence
+            WatchProgressStorage.savePayload(profileId, payload)
+            if (pendingPersists[profileId]?.sequence == pending.sequence) {
+                pendingPersists.remove(profileId)
+            }
+        }
+    }
+
+    private fun persist() {
+        val (profileId, pending) = enqueuePendingPersist()
         // The JSON encode and the SharedPreferences write run off the caller's dispatcher:
         // the player persists progress ticks from the main thread.
         syncScope.launch {
-            val payload = WatchProgressCodec.encodePayload(
-                entries = pending.entries,
-                lastSuccessfulPushEpochMs = pending.lastSuccessfulPushEpochMs,
-                deltaCursorEventId = pending.deltaCursorEventId,
-                deltaInitialized = pending.deltaInitialized,
-                dirtyProgressKeys = pending.dirtyProgressKeys,
-            )
-            synchronized(persistLock) {
-                if (pending.sequence <= persistedSequence) return@synchronized
-                persistedSequence = pending.sequence
-                WatchProgressStorage.savePayload(profileId, payload)
-                if (pendingPersists[profileId]?.sequence == pending.sequence) {
-                    pendingPersists.remove(profileId)
-                }
-            }
+            commitPendingPersist(profileId = profileId, pending = pending)
         }
+    }
+
+    private fun persistSynchronously() {
+        val (profileId, pending) = enqueuePendingPersist()
+        commitPendingPersist(profileId = profileId, pending = pending)
     }
 
     private fun recordSuccessfulPush(
@@ -1859,6 +1948,7 @@ object WatchProgressRepository {
                 deltaCursorEventId = storedPayload.deltaCursorEventId,
                 deltaInitialized = storedPayload.deltaInitialized,
                 dirtyProgressKeys = remainingDirtyKeys,
+                offlineProviderEntries = storedPayload.offlineProviderEntries,
             ),
         )
     }
@@ -1925,6 +2015,88 @@ object WatchProgressRepository {
         synchronized(entriesLock) {
             entriesByProgressKey.clear()
             dirtyProgressKeys.clear()
+            offlineProviderEntriesByKey.clear()
+        }
+    }
+
+    private fun offlineProviderEntriesSnapshot(): List<WatchProgressEntry> =
+        synchronized(entriesLock) {
+            offlineProviderEntriesByKey.values.toList()
+        }
+
+    private fun replaceOfflineProviderEntries(entries: Collection<WatchProgressEntry>) {
+        synchronized(entriesLock) {
+            offlineProviderEntriesByKey = entries.newestByProgressKey().toMutableMap()
+        }
+    }
+
+    private fun upsertOfflineProviderEntry(entry: WatchProgressEntry) {
+        synchronized(entriesLock) {
+            val resolved = entry.normalizedCompletion().withResolvedProgressKey()
+            val key = resolved.resolvedProgressKey()
+            val existing = offlineProviderEntriesByKey[key]
+            if (existing == null || resolved.isFresherThan(existing)) {
+                offlineProviderEntriesByKey[key] = resolved
+            }
+        }
+    }
+
+    private fun removeOfflineProviderEntries(entries: Collection<WatchProgressEntry>): Boolean {
+        if (entries.isEmpty()) return false
+        return synchronized(entriesLock) {
+            val targetKeys = entries.mapTo(mutableSetOf()) { it.resolvedProgressKey() }
+            val keysToRemove = offlineProviderEntriesByKey
+                .filterValues { offline ->
+                    offline.resolvedProgressKey() in targetKeys || entries.any { target ->
+                        offline.videoId == target.videoId || (
+                            offline.parentMetaId == target.parentMetaId &&
+                                offline.seasonNumber == target.seasonNumber &&
+                                offline.episodeNumber == target.episodeNumber
+                            )
+                    }
+                }
+                .keys
+                .toList()
+            keysToRemove.forEach(offlineProviderEntriesByKey::remove)
+            keysToRemove.isNotEmpty()
+        }
+    }
+
+    private fun replayOfflineProviderEntries() {
+        val provider = activeProgressProvider() ?: return
+        val cached = offlineProviderEntriesSnapshot()
+        cached.forEach(provider::applyOptimisticProgress)
+    }
+
+    private fun reconcileOfflineProviderEntries(remoteEntries: List<WatchProgressEntry>): Boolean {
+        val cached = offlineProviderEntriesSnapshot()
+        if (cached.isEmpty()) return false
+        val keysToRemove = cached.mapNotNull { offline ->
+            val match = remoteEntries.firstOrNull { remote ->
+                remote.videoId == offline.videoId || (
+                    remote.parentMetaId == offline.parentMetaId &&
+                        remote.seasonNumber == offline.seasonNumber &&
+                        remote.episodeNumber == offline.episodeNumber
+                    )
+            } ?: return@mapNotNull null
+            val normalizedRemote = match.normalizedCompletion()
+            val normalizedOffline = offline.normalizedCompletion()
+            val remoteNewEnough = normalizedRemote.lastUpdatedEpochMs >= normalizedOffline.lastUpdatedEpochMs - 60_000L
+            val confirmed = if (normalizedOffline.isEffectivelyCompleted) {
+                normalizedRemote.isEffectivelyCompleted && remoteNewEnough
+            } else {
+                (normalizedRemote.progressFraction - normalizedOffline.progressFraction) in -0.03f..0.03f &&
+                    remoteNewEnough
+            }
+            if (confirmed) offline.resolvedProgressKey() else null
+        }
+        if (keysToRemove.isEmpty()) return false
+        return synchronized(entriesLock) {
+            var changed = false
+            keysToRemove.forEach { key ->
+                if (offlineProviderEntriesByKey.remove(key) != null) changed = true
+            }
+            changed
         }
     }
 

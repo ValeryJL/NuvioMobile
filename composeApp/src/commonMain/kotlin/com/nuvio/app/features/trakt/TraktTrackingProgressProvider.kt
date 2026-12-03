@@ -34,6 +34,13 @@ object TraktTrackingProgressProvider : TrackingProgressProvider {
         val explicitPercent = entry.normalizedProgressPercent ?: return false
         if (explicitPercent < TRAKT_PLAYBACK_NEXT_UP_SEED_PERCENT_THRESHOLD) return false
 
+        val traktState = TraktProgressRepository.uiState.value
+        if ((!traktState.hasLoadedRemoteProgress || traktState.errorMessage != null) &&
+            TraktProgressRepository.hasOptimisticProgressFor(entry)
+        ) {
+            return true
+        }
+
         val ageMs = nowEpochMs - entry.lastUpdatedEpochMs
         return ageMs in 0..OPTIMISTIC_NEXT_UP_SEED_WINDOW_MS
     }

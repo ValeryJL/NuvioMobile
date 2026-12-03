@@ -109,6 +109,7 @@ object WatchingActions {
                 videoId = meta.episodePlaybackId(episode),
                 parentMetaId = meta.id,
             )
+            WatchProgressRepository.recordOfflineCompletedEpisodeSeed(watchedItem)
         }
         reconcileSeriesWatchedState(meta)
     }
@@ -186,11 +187,13 @@ object WatchingActions {
 
     fun markContinueWatchingWatched(item: ContinueWatchingItem) {
         if (!item.canMarkWatched()) return
-        WatchedRepository.markWatched(item.toWatchedItem())
+        val watchedItem = item.toWatchedItem()
+        WatchedRepository.markWatched(watchedItem)
         WatchProgressRepository.clearProgress(
             videoId = item.videoId,
             parentMetaId = item.parentMetaId,
         )
+        WatchProgressRepository.recordOfflineCompletedEpisodeSeed(watchedItem)
         if (!item.parentMetaType.isSeriesLikeType()) return
         actionScope.launch {
             MetaDetailsRepository.fetch(type = item.parentMetaType, id = item.parentMetaId)

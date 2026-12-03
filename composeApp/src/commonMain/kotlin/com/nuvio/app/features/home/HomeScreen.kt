@@ -51,6 +51,9 @@ import com.nuvio.app.features.details.MetaDetailsRepository
 import com.nuvio.app.features.details.MetaVideo
 import com.nuvio.app.features.details.SeriesPrimaryAction
 import com.nuvio.app.features.details.seriesPrimaryAction
+import com.nuvio.app.features.downloads.DownloadItem
+import com.nuvio.app.features.downloads.DownloadsRepository
+import com.nuvio.app.features.watchprogress.buildOfflineDownloadedMetaDetails
 import com.nuvio.app.features.home.components.HomeCatalogRowSection
 import com.nuvio.app.features.home.components.HomeContinueWatchingSection
 import com.nuvio.app.features.home.components.HomeEmptyStateCard
@@ -170,6 +173,18 @@ fun HomeScreen(
     val watchProgressUiState by WatchProgressRepository.uiState.collectAsStateWithLifecycle()
     val effectiveWatchProgressSource = watchProgressUiState.source
     val cloudLibraryUiState by CloudLibraryRepository.uiState.collectAsStateWithLifecycle()
+    val downloadsUiState by remember {
+        DownloadsRepository.ensureLoaded()
+        DownloadsRepository.uiState
+    }.collectAsStateWithLifecycle()
+    val downloadedEpisodes = remember(downloadsUiState.items) {
+        downloadsUiState.items.filter { item -> item.isPlayable && item.isEpisode }
+    }
+    val downloadedEpisodesKey = remember(downloadedEpisodes) {
+        downloadedEpisodes.map { item ->
+            Triple(item.parentMetaId, item.seasonNumber, item.episodeNumber)
+        }
+    }
     val networkStatusUiState by NetworkStatusRepository.uiState.collectAsStateWithLifecycle()
     val trackingSettingsUiState by remember {
         TrackingSettingsRepository.ensureLoaded()
@@ -631,17 +646,25 @@ fun HomeScreen(
         watchedUiState.isLoaded,
         watchedUiState.hasLoadedRemoteItems,
         watchProgressUiState.hasLoadedRemoteProgress,
+        downloadedEpisodesKey,
         activeProfileId,
         effectiveWatchProgressSource,
         cwCacheGeneration,
     ) { active ->
         if (!active || preparedProjectionGeneration != cachedProjectionGeneration) return@ScreenActivityEffect
+        val isOfflineWithLocalSeeds = (
+            networkStatusUiState.condition == NetworkCondition.NoInternet ||
+                networkStatusUiState.condition == NetworkCondition.ServersUnreachable
+            ) &&
+            completedSeriesCandidates.isNotEmpty() &&
+            (progressProviderOwnsCompletedHistory || watchedUiState.isLoaded)
         if (
             !isHomeNextUpSeedSourceLoaded(
                 providerOwnsCompletedHistory = progressProviderOwnsCompletedHistory,
                 hasLoadedRemoteProgress = watchProgressUiState.hasLoadedRemoteProgress,
                 hasLoadedWatchedItems = watchedUiState.isLoaded,
                 hasLoadedRemoteWatchedItems = watchedUiState.hasLoadedRemoteItems,
+                isOfflineWithLocalSeeds = isOfflineWithLocalSeeds,
             )
         ) {
             return@ScreenActivityEffect
@@ -731,6 +754,7 @@ fun HomeScreen(
                                     showUnairedNextUp = continueWatchingPreferences.showUnairedNextUp,
                                     dismissedNextUpKeys = continueWatchingPreferences.dismissedNextUpKeys,
                                     providerOwnsCompletedHistory = progressProviderOwnsCompletedHistory,
+                                    downloadedItems = downloadedEpisodes,
                                 )
                             }
                         } catch (error: Throwable) {
@@ -1389,9 +1413,10 @@ internal fun isHomeNextUpSeedSourceLoaded(
     hasLoadedRemoteProgress: Boolean,
     hasLoadedWatchedItems: Boolean,
     hasLoadedRemoteWatchedItems: Boolean,
-): Boolean = hasLoadedRemoteProgress && (
+    isOfflineWithLocalSeeds: Boolean = false,
+): Boolean = (hasLoadedRemoteProgress && (
     providerOwnsCompletedHistory || (hasLoadedWatchedItems && hasLoadedRemoteWatchedItems)
-)
+    )) || isOfflineWithLocalSeeds
 
 internal fun cachedNextUpHasAired(
     cached: CachedNextUpItem,
@@ -1452,6 +1477,7 @@ internal fun classifyHomeNextUpCandidateMetadata(
     freshItem: ContinueWatchingItem,
     cachedFallbackItem: ContinueWatchingItem?,
     dismissedNextUpKeys: Set<String>,
+    allowMissingArtwork: Boolean = false,
 ): HomeNextUpCandidateMetadataDecision {
     val mergedItem = freshItem.withFallbackMetadata(cachedFallbackItem)
     val dismissKey = nextUpDismissKey(
@@ -1459,9 +1485,12 @@ internal fun classifyHomeNextUpCandidateMetadata(
         mergedItem.nextUpSeedSeasonNumber,
         mergedItem.nextUpSeedEpisodeNumber,
     )
+    val hasUsableTitle = mergedItem.title.isNotBlank() &&
+        !mergedItem.title.equals(mergedItem.parentMetaId, ignoreCase = true)
     val outcome = when {
         dismissKey in dismissedNextUpKeys -> HomeNextUpCandidateMetadataOutcome.Dismissed
         hasUsableHomeNextUpMetadata(mergedItem) -> HomeNextUpCandidateMetadataOutcome.Ready
+        allowMissingArtwork && hasUsableTitle -> HomeNextUpCandidateMetadataOutcome.Ready
         else -> HomeNextUpCandidateMetadataOutcome.Transient
     }
     return HomeNextUpCandidateMetadataDecision(
@@ -1480,9 +1509,10 @@ private suspend fun resolveHomeNextUpCandidate(
     showUnairedNextUp: Boolean,
     dismissedNextUpKeys: Set<String>,
     providerOwnsCompletedHistory: Boolean,
+    downloadedItems: List<DownloadItem> = emptyList(),
 ): HomeNextUpResolutionAttempt {
     val contentId = completedEntry.content.id
-    val meta = try {
+    val remoteMeta = try {
         MetaDetailsRepository.fetch(
             type = completedEntry.content.type,
             id = contentId,
@@ -1491,9 +1521,16 @@ private suspend fun resolveHomeNextUpCandidate(
         if (error is CancellationException) throw error
         null
     }
-    if (meta == null) {
-        return HomeNextUpResolutionAttempt.transientFailure()
+    val offlineMeta = if (remoteMeta == null) {
+        buildOfflineDownloadedMetaDetails(
+            content = completedEntry.content,
+            downloads = downloadedItems,
+        )
+    } else {
+        null
     }
+    val meta = remoteMeta ?: offlineMeta ?: return HomeNextUpResolutionAttempt.transientFailure()
+    val isOfflineDownloadFallback = remoteMeta == null && offlineMeta != null
 
     val resolvedProgressEntries = WatchProgressRepository.prepareNextUpProgressEntries(
         entries = watchProgressEntries,
@@ -1504,7 +1541,7 @@ private suspend fun resolveHomeNextUpCandidate(
         watchedItemKey(item.type, item.id, item.season, item.episode)
     }
 
-    if (!providerOwnsCompletedHistory) {
+    if (!providerOwnsCompletedHistory && !isOfflineDownloadFallback) {
         WatchedRepository.reconcileFullyWatchedSeriesState(
             meta = meta,
             todayIsoDate = todayIsoDate,
@@ -1529,7 +1566,11 @@ private suspend fun resolveHomeNextUpCandidate(
         showUnairedNextUp = showUnairedNextUp,
     )
     if (action == null) {
-        return HomeNextUpResolutionAttempt.conclusiveNone()
+        return if (isOfflineDownloadFallback) {
+            HomeNextUpResolutionAttempt.transientFailure()
+        } else {
+            HomeNextUpResolutionAttempt.conclusiveNone()
+        }
     }
     if (action.resumePositionMs != null) {
         return HomeNextUpResolutionAttempt.conclusiveNone()
@@ -1537,13 +1578,18 @@ private suspend fun resolveHomeNextUpCandidate(
 
     val nextEpisode = meta.videoForSeriesAction(action)
     if (nextEpisode == null) {
-        return HomeNextUpResolutionAttempt.conclusiveNone()
+        return if (isOfflineDownloadFallback) {
+            HomeNextUpResolutionAttempt.transientFailure()
+        } else {
+            HomeNextUpResolutionAttempt.conclusiveNone()
+        }
     }
     val metadataDecision = classifyHomeNextUpCandidateMetadata(
         freshItem = completedEntry.toContinueWatchingSeed(meta)
             .toUpNextContinueWatchingItem(nextEpisode),
         cachedFallbackItem = cachedFallbackItem,
         dismissedNextUpKeys = dismissedNextUpKeys,
+        allowMissingArtwork = isOfflineDownloadFallback,
     )
     val item = metadataDecision.item
     if (metadataDecision.outcome == HomeNextUpCandidateMetadataOutcome.Dismissed) {
