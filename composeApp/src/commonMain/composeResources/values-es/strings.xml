@@ -2681,4 +2681,6 @@
     <string name="settings_security_email_change_sent">Confirmación enviada. Revisá tu correo para completar el cambio.</string>
     <string name="settings_security_email_change_failed">No se pudo solicitar el cambio de correo.</string>
     <string name="settings_security_save_action">Guardar</string>
+    <string name="player_android_libmpv_output_gpu_next_desc">Renderer libmpv moderno con procesamiento de mayor calidad.</string>
+    <string name="player_android_libmpv_output_gpu_desc">Renderer de compatibilidad para dispositivos con problemas con GPU next.</string>
 </resources>
