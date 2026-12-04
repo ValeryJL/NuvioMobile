@@ -63,6 +63,22 @@ class P2pStreamingEngineAndroidTest {
     }
 
     @Test
+    fun diskDownloadConfigAlwaysEnforcesPositiveMemoryStorageCapacity() {
+        val config = buildNuvioEngineConfig(
+            stateDirectory = File("state"),
+            cacheDirectory = File("cache"),
+            uploadEnabled = false,
+            torrentProfile = P2pTorrentProfile.BALANCED,
+            cacheSize = P2pCacheSize.NONE,
+            memoryStorageCapacityBytes = 0L,
+        )
+
+        assertEquals(NuvioStorageMode.Disk, config.storageMode)
+        assertEquals(0L, config.diskCacheCapacityBytes)
+        assertEquals(MinP2pMemoryStorageBytes, config.memoryStorageCapacityBytes)
+    }
+
+    @Test
     fun memoryStorageCapacityFollowsDeviceMemoryWithinBounds() {
         val gib = 1024L * 1024L * 1024L
         assertEquals(256L * 1024L * 1024L, p2pMemoryStorageCapacityBytes(2L * gib, lowRamDevice = false))

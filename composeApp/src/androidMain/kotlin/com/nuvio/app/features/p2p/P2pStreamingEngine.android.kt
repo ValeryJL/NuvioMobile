@@ -55,7 +55,7 @@ internal fun buildNuvioEngineConfig(
     } else {
         NuvioStorageMode.Disk
     },
-    memoryStorageCapacityBytes = memoryStorageCapacityBytes,
+    memoryStorageCapacityBytes = memoryStorageCapacityBytes.coerceAtLeast(MinP2pMemoryStorageBytes),
     torrentProfile = when (torrentProfile) {
         P2pTorrentProfile.SOFT -> NuvioTorrentProfile.Soft
         P2pTorrentProfile.BALANCED -> NuvioTorrentProfile.Balanced

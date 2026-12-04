@@ -3,6 +3,7 @@ package com.nuvio.app.features.downloads
 import android.content.Context
 import android.util.Log
 import com.nuvio.app.features.p2p.DEFAULT_P2P_TRACKERS
+import com.nuvio.app.features.p2p.MinP2pMemoryStorageBytes
 import com.nuvio.app.features.p2p.P2pCacheSize
 import com.nuvio.app.features.p2p.P2pSettingsRepository
 import com.nuvio.app.features.p2p.P2pSettingsStorage
@@ -212,7 +213,7 @@ internal class NuvioEngineTorrentSessionProvider(
                 uploadEnabled = desiredConfig.uploadEnabled,
                 torrentProfile = desiredConfig.torrentProfile,
                 cacheSize = P2pCacheSize.NONE,
-                memoryStorageCapacityBytes = 0L,
+                memoryStorageCapacityBytes = MinP2pMemoryStorageBytes,
             ),
         )
         engine = created
