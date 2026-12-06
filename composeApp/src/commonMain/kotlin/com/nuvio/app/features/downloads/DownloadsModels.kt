@@ -127,3 +127,79 @@ internal val downloadSeriesEpisodeComparator: Comparator<DownloadItem> =
         .thenBy { it.episodeTitle?.trim().orEmpty().lowercase() }
         .thenBy { it.title.trim().lowercase() }
         .thenBy { it.id }
+
+internal sealed interface DownloadsRootEntry {
+    val key: String
+    val addedAtEpochMs: Long
+
+    data class Movie(val item: DownloadItem) : DownloadsRootEntry {
+        override val key: String get() = item.id
+        override val addedAtEpochMs: Long get() = item.createdAtEpochMs
+    }
+
+    data class Show(
+        val showId: String,
+        val episodes: List<DownloadItem>,
+        val completedCount: Int,
+        val downloadingCount: Int,
+        val queuedCount: Int,
+        val pausedCount: Int,
+        val failedCount: Int,
+    ) : DownloadsRootEntry {
+        override val key: String get() = "show:$showId"
+        override val addedAtEpochMs: Long get() = episodes.maxOf { it.createdAtEpochMs }
+        val cover: DownloadItem
+            get() = episodes.firstOrNull { !it.poster.isNullOrBlank() || !it.background.isNullOrBlank() }
+                ?: episodes.first()
+        val activeCount: Int
+            get() = downloadingCount + queuedCount + pausedCount + failedCount
+        val activeDownloadingProgress: Float?
+            get() {
+                val downloading = episodes.filter { it.status == DownloadStatus.Downloading }
+                if (downloading.isEmpty()) return null
+                if (downloading.any { (it.totalBytes ?: 0L) <= 0L }) return null
+                val total = downloading.sumOf { it.totalBytes ?: 0L }
+                if (total <= 0L) return null
+                val downloaded = downloading.sumOf { it.downloadedBytes.coerceAtLeast(0L) }
+                return (downloaded.toDouble() / total.toDouble()).toFloat().coerceIn(0f, 1f)
+            }
+    }
+}
+
+internal data class DownloadsRootPresentation(
+    val activeMovies: List<DownloadItem>,
+    val entries: List<DownloadsRootEntry>,
+    val allActiveCount: Int,
+    val hasDownloadingOrQueued: Boolean,
+    val hasPaused: Boolean,
+)
+
+internal fun List<DownloadItem>.toDownloadsRootPresentation(): DownloadsRootPresentation {
+    val activeAll = filter { it.status != DownloadStatus.Completed }
+    val activeMovies = activeAll.filterNot { it.isEpisode }
+    val completedMovies = filter { !it.isEpisode && it.status == DownloadStatus.Completed }
+        .map { DownloadsRootEntry.Movie(it) }
+    val shows = filter { it.isEpisode }
+        .groupBy { it.parentMetaId }
+        .map { (showId, rawEpisodes) ->
+            val sortedEpisodes = rawEpisodes.sortedForSeriesDownloads()
+            DownloadsRootEntry.Show(
+                showId = showId,
+                episodes = sortedEpisodes,
+                completedCount = sortedEpisodes.count { it.status == DownloadStatus.Completed },
+                downloadingCount = sortedEpisodes.count { it.status == DownloadStatus.Downloading },
+                queuedCount = sortedEpisodes.count { it.status == DownloadStatus.Queued },
+                pausedCount = sortedEpisodes.count { it.status == DownloadStatus.Paused },
+                failedCount = sortedEpisodes.count { it.status == DownloadStatus.Failed },
+            )
+        }
+    return DownloadsRootPresentation(
+        activeMovies = activeMovies,
+        entries = (completedMovies + shows).sortedByDescending { it.addedAtEpochMs },
+        allActiveCount = activeAll.size,
+        hasDownloadingOrQueued = activeAll.any {
+            it.status == DownloadStatus.Downloading || it.status == DownloadStatus.Queued
+        },
+        hasPaused = activeAll.any { it.status == DownloadStatus.Paused },
+    )
+}

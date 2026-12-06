@@ -330,4 +330,202 @@ class DownloadsModelsTest {
         val decodedQueued = json.decodeFromString<DownloadItem>(json.encodeToString(queued))
         assertEquals(DownloadStatus.Queued, decodedQueued.status)
     }
+
+    @Test
+    fun `toDownloadsRootPresentation hides active episodes from activeMovies and creates show entry immediately`() {
+        val showDownloading = sampleEpisode(
+            id = "ep-1",
+            showId = "tt-show-1",
+            title = "Series One",
+            season = 1,
+            episode = 1,
+            status = DownloadStatus.Downloading,
+            downloadedBytes = 250L,
+            totalBytes = 1_000L,
+            createdAtEpochMs = 100L,
+        )
+        val showQueued = sampleEpisode(
+            id = "ep-2",
+            showId = "tt-show-1",
+            title = "Series One",
+            season = 1,
+            episode = 2,
+            status = DownloadStatus.Queued,
+            createdAtEpochMs = 200L,
+        )
+        val showPaused = sampleEpisode(
+            id = "ep-3",
+            showId = "tt-show-2",
+            title = "Series Two",
+            season = 1,
+            episode = 1,
+            status = DownloadStatus.Paused,
+            createdAtEpochMs = 150L,
+        )
+        val showFailed = sampleEpisode(
+            id = "ep-4",
+            showId = "tt-show-2",
+            title = "Series Two",
+            season = 1,
+            episode = 2,
+            status = DownloadStatus.Failed,
+            createdAtEpochMs = 175L,
+        )
+
+        val presentation = listOf(showDownloading, showQueued, showPaused, showFailed)
+            .toDownloadsRootPresentation()
+
+        assertTrue(presentation.activeMovies.isEmpty())
+        assertEquals(4, presentation.allActiveCount)
+        assertTrue(presentation.hasDownloadingOrQueued)
+        assertTrue(presentation.hasPaused)
+
+        assertEquals(2, presentation.entries.size)
+        val firstShow = assertIs<DownloadsRootEntry.Show>(presentation.entries[0])
+        assertEquals("tt-show-1", firstShow.showId)
+        assertEquals(0, firstShow.completedCount)
+        assertEquals(1, firstShow.downloadingCount)
+        assertEquals(1, firstShow.queuedCount)
+        assertEquals(0, firstShow.pausedCount)
+        assertEquals(0, firstShow.failedCount)
+        assertEquals(2, firstShow.activeCount)
+        assertEquals(0.25f, firstShow.activeDownloadingProgress)
+
+        val secondShow = assertIs<DownloadsRootEntry.Show>(presentation.entries[1])
+        assertEquals("tt-show-2", secondShow.showId)
+        assertEquals(0, secondShow.completedCount)
+        assertEquals(1, secondShow.pausedCount)
+        assertEquals(1, secondShow.failedCount)
+        assertNull(secondShow.activeDownloadingProgress)
+    }
+
+    @Test
+    fun `toDownloadsRootPresentation keeps active movies separate aggregates mixed shows and picks artwork cover`() {
+        val activeMovie = sampleMovie(
+            id = "mov-active",
+            metaId = "tt-mov-1",
+            title = "Active Movie",
+            status = DownloadStatus.Downloading,
+            createdAtEpochMs = 50L,
+        )
+        val completedMovie = sampleMovie(
+            id = "mov-done",
+            metaId = "tt-mov-2",
+            title = "Done Movie",
+            status = DownloadStatus.Completed,
+            createdAtEpochMs = 300L,
+        )
+        val epWithoutArt = sampleEpisode(
+            id = "ep-a",
+            showId = "tt-show",
+            title = "Mixed Show",
+            season = 1,
+            episode = 1,
+            status = DownloadStatus.Completed,
+            poster = null,
+            createdAtEpochMs = 100L,
+        )
+        val epDownloadingWithArt = sampleEpisode(
+            id = "ep-b",
+            showId = "tt-show",
+            title = "Mixed Show",
+            season = 1,
+            episode = 2,
+            status = DownloadStatus.Downloading,
+            poster = "https://img.example.com/poster.jpg",
+            downloadedBytes = 300L,
+            totalBytes = 600L,
+            createdAtEpochMs = 400L,
+        )
+        val epDownloadingUnknownSize = sampleEpisode(
+            id = "ep-c",
+            showId = "tt-show",
+            title = "Mixed Show",
+            season = 1,
+            episode = 3,
+            status = DownloadStatus.Downloading,
+            downloadedBytes = 100L,
+            totalBytes = null,
+            createdAtEpochMs = 200L,
+        )
+
+        val presentation = listOf(
+            activeMovie,
+            completedMovie,
+            epWithoutArt,
+            epDownloadingWithArt,
+            epDownloadingUnknownSize,
+        ).toDownloadsRootPresentation()
+
+        assertEquals(listOf("mov-active"), presentation.activeMovies.map { it.id })
+        assertEquals(3, presentation.allActiveCount)
+        assertTrue(presentation.hasDownloadingOrQueued)
+        assertFalse(presentation.hasPaused)
+
+        assertEquals(2, presentation.entries.size)
+        val showEntry = assertIs<DownloadsRootEntry.Show>(presentation.entries[0])
+        assertEquals("tt-show", showEntry.showId)
+        assertEquals(1, showEntry.completedCount)
+        assertEquals(2, showEntry.downloadingCount)
+        assertEquals("ep-b", showEntry.cover.id)
+        assertNull(showEntry.activeDownloadingProgress)
+
+        val movieEntry = assertIs<DownloadsRootEntry.Movie>(presentation.entries[1])
+        assertEquals("mov-done", movieEntry.item.id)
+    }
+
+    private fun sampleMovie(
+        id: String,
+        metaId: String,
+        title: String,
+        status: DownloadStatus,
+        createdAtEpochMs: Long,
+    ) = DownloadItem(
+        id = id,
+        contentType = "movie",
+        parentMetaId = metaId,
+        parentMetaType = "movie",
+        videoId = metaId,
+        title = title,
+        streamTitle = "1080p",
+        providerName = "Addon",
+        sourceUrl = "https://cdn.example.com/$id.mp4",
+        fileName = "$id.mp4",
+        status = status,
+        createdAtEpochMs = createdAtEpochMs,
+        updatedAtEpochMs = createdAtEpochMs,
+    )
+
+    private fun sampleEpisode(
+        id: String,
+        showId: String,
+        title: String,
+        season: Int,
+        episode: Int,
+        status: DownloadStatus,
+        poster: String? = null,
+        downloadedBytes: Long = 0L,
+        totalBytes: Long? = null,
+        createdAtEpochMs: Long,
+    ) = DownloadItem(
+        id = id,
+        contentType = "series",
+        parentMetaId = showId,
+        parentMetaType = "series",
+        videoId = "$showId:$season:$episode",
+        title = title,
+        poster = poster,
+        seasonNumber = season,
+        episodeNumber = episode,
+        episodeTitle = "Episode $episode",
+        streamTitle = "1080p",
+        providerName = "Addon",
+        sourceUrl = "https://cdn.example.com/$id.mp4",
+        fileName = "$id.mp4",
+        status = status,
+        downloadedBytes = downloadedBytes,
+        totalBytes = totalBytes,
+        createdAtEpochMs = createdAtEpochMs,
+        updatedAtEpochMs = createdAtEpochMs,
+    )
 }

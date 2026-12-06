@@ -299,8 +299,7 @@ private fun LazyListScope.downloadsRootContent(
         return
     }
 
-    val activeItems = items.filter { it.status != DownloadStatus.Completed }
-    val entries = items.downloadedEntries()
+    val presentation = items.toDownloadsRootPresentation()
 
     item(key = "summary") {
         val titleCount = items.distinctBy { it.parentMetaId }.size
@@ -312,30 +311,23 @@ private fun LazyListScope.downloadsRootContent(
         )
     }
 
-    if (activeItems.isNotEmpty()) {
+    val onBulkAction: () -> Unit = {
+        if (presentation.hasDownloadingOrQueued) {
+            DownloadsRepository.pauseActiveDownloads()
+        } else {
+            DownloadsRepository.resumePausedDownloads()
+        }
+    }
+
+    if (presentation.activeMovies.isNotEmpty()) {
         item(key = "active_header") {
-            val hasDownloadingOrQueued = activeItems.any {
-                it.status == DownloadStatus.Downloading || it.status == DownloadStatus.Queued
-            }
-            val hasPaused = activeItems.any { it.status == DownloadStatus.Paused }
             SectionHeader(
                 title = stringResource(Res.string.downloads_section_active),
-                actionText = when {
-                    activeItems.size < 2 -> null
-                    hasDownloadingOrQueued -> stringResource(Res.string.downloads_pause_all)
-                    hasPaused -> stringResource(Res.string.downloads_resume_all)
-                    else -> null
-                },
-                onAction = {
-                    if (hasDownloadingOrQueued) {
-                        DownloadsRepository.pauseActiveDownloads()
-                    } else {
-                        DownloadsRepository.resumePausedDownloads()
-                    }
-                },
+                actionText = presentation.bulkActionLabel(),
+                onAction = onBulkAction,
             )
         }
-        items(items = activeItems, key = { it.id }) { item ->
+        items(items = presentation.activeMovies, key = { it.id }) { item ->
             ActiveDownloadRow(
                 item = item,
                 speedBytesPerSecond = speeds[item.id],
@@ -347,25 +339,46 @@ private fun LazyListScope.downloadsRootContent(
         }
     }
 
-    if (entries.isNotEmpty()) {
-        item(key = "downloaded_header") {
-            SectionHeader(title = stringResource(Res.string.downloads_section_downloaded))
+    if (presentation.entries.isNotEmpty()) {
+        val hasCompletedEntries = presentation.entries.any {
+            it is DownloadsRootEntry.Movie || (it is DownloadsRootEntry.Show && it.completedCount > 0)
         }
-        items(items = entries, key = { it.key }) { entry ->
+        item(key = "downloaded_header") {
+            SectionHeader(
+                title = stringResource(
+                    if (hasCompletedEntries) {
+                        Res.string.downloads_section_downloaded
+                    } else {
+                        Res.string.downloads_section_active
+                    },
+                ),
+                actionText = if (presentation.activeMovies.isEmpty()) presentation.bulkActionLabel() else null,
+                onAction = onBulkAction,
+            )
+        }
+        items(items = presentation.entries, key = { it.key }) { entry ->
             when (entry) {
-                is DownloadedEntry.Movie -> DownloadedMovieRow(
+                is DownloadsRootEntry.Movie -> DownloadedMovieRow(
                     item = entry.item,
                     watchStatus = watchStatusOf(entry.item),
                     onPlay = { onPlay(entry.item) },
                     onOpenActions = { onOpenActions(entry.item) },
                 )
-                is DownloadedEntry.Show -> DownloadedShowRow(
-                    cover = entry.episodes.first(),
-                    episodeCount = entry.episodes.size,
-                    sizeBytes = entry.episodes.sumOf { it.sizeOnDiskBytes },
-                    downloadingCount = entry.downloadingCount,
-                    onOpen = { onOpenShow(entry.episodes.first()) },
-                )
+                is DownloadsRootEntry.Show -> {
+                    val showSpeedBytesPerSecond = entry.episodes
+                        .asSequence()
+                        .filter { it.status == DownloadStatus.Downloading }
+                        .mapNotNull { speeds[it.id]?.takeIf { speed -> speed > 0L } }
+                        .sum()
+                        .takeIf { it > 0L }
+                    DownloadedShowRow(
+                        entry = entry,
+                        sizeBytes = entry.episodes.sumOf { it.sizeOnDiskBytes },
+                        speedBytesPerSecond = showSpeedBytesPerSecond,
+                        waitingForWifi = waitingForWifi,
+                        onOpen = { onOpenShow(entry.cover) },
+                    )
+                }
             }
         }
     }
@@ -541,42 +554,12 @@ private fun DeleteDownloadDialog(
     )
 }
 
-private sealed interface DownloadedEntry {
-    val key: String
-    val addedAtEpochMs: Long
-
-    data class Movie(val item: DownloadItem) : DownloadedEntry {
-        override val key: String get() = item.id
-        override val addedAtEpochMs: Long get() = item.createdAtEpochMs
-    }
-
-    data class Show(
-        val episodes: List<DownloadItem>,
-        val downloadingCount: Int,
-    ) : DownloadedEntry {
-        override val key: String get() = "show:${episodes.first().parentMetaId}"
-        override val addedAtEpochMs: Long get() = episodes.maxOf { it.createdAtEpochMs }
-    }
-}
-
-private fun List<DownloadItem>.downloadedEntries(): List<DownloadedEntry> {
-    val completed = filter { it.status == DownloadStatus.Completed }
-    val downloadingByShow = filter { it.isEpisode && it.status != DownloadStatus.Completed }
-        .groupingBy { it.parentMetaId }
-        .eachCount()
-    val movies = completed
-        .filterNot { it.isEpisode }
-        .map { DownloadedEntry.Movie(it) }
-    val shows = completed
-        .filter { it.isEpisode }
-        .groupBy { it.parentMetaId }
-        .map { (showId, episodes) ->
-            DownloadedEntry.Show(
-                episodes = episodes.sortedForSeriesDownloads(),
-                downloadingCount = downloadingByShow[showId] ?: 0,
-            )
-        }
-    return (movies + shows).sortedByDescending { it.addedAtEpochMs }
+@Composable
+private fun DownloadsRootPresentation.bulkActionLabel(): String? = when {
+    allActiveCount < 2 -> null
+    hasDownloadingOrQueued -> stringResource(Res.string.downloads_pause_all)
+    hasPaused -> stringResource(Res.string.downloads_resume_all)
+    else -> null
 }
 
 private fun DownloadItem.toggleTransfer() {

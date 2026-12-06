@@ -42,6 +42,9 @@ import nuvio.composeapp.generated.resources.compose_action_pause
 import nuvio.composeapp.generated.resources.details_actions_menu_label
 import nuvio.composeapp.generated.resources.downloads_downloading_count
 import nuvio.composeapp.generated.resources.downloads_episodes
+import nuvio.composeapp.generated.resources.downloads_failed_count
+import nuvio.composeapp.generated.resources.downloads_paused_count
+import nuvio.composeapp.generated.resources.downloads_queued_count
 import nuvio.composeapp.generated.resources.downloads_speed
 import nuvio.composeapp.generated.resources.downloads_status_downloading
 import nuvio.composeapp.generated.resources.downloads_status_failed
@@ -130,28 +133,54 @@ internal fun DownloadedMovieRow(
 
 @Composable
 internal fun DownloadedShowRow(
-    cover: DownloadItem,
-    episodeCount: Int,
+    entry: DownloadsRootEntry.Show,
     sizeBytes: Long,
-    downloadingCount: Int,
+    speedBytesPerSecond: Long?,
+    waitingForWifi: Boolean = false,
     onOpen: () -> Unit,
 ) {
     val tokens = MaterialTheme.nuvio
     DownloadRow(
         artwork = {
-            DownloadPoster(item = cover)
+            DownloadPoster(item = entry.cover)
         },
-        title = cover.title,
-        subtitle = listOf(
+        title = entry.cover.title,
+        subtitle = listOfNotNull(
             stringResource(Res.string.media_series),
-            pluralStringResource(Res.plurals.downloads_episodes, episodeCount, episodeCount),
-            formatBytes(sizeBytes),
+            pluralStringResource(Res.plurals.downloads_episodes, entry.completedCount, entry.completedCount)
+                .takeIf { entry.completedCount > 0 },
+            formatBytes(sizeBytes).takeIf { sizeBytes > 0L },
         ).joinToString(DownloadTextSeparator),
         onClick = onOpen,
         onLongClick = null,
         footer = {
-            if (downloadingCount > 0) {
-                StatusText(text = stringResource(Res.string.downloads_downloading_count, downloadingCount))
+            val primaryParts = buildList {
+                if (entry.downloadingCount > 0) {
+                    if (waitingForWifi) {
+                        add(stringResource(Res.string.downloads_status_waiting_wifi))
+                    } else {
+                        add(stringResource(Res.string.downloads_downloading_count, entry.downloadingCount))
+                        entry.activeDownloadingProgress?.let { add("${(it * 100f).toInt()}%") }
+                        speedBytesPerSecond?.takeIf { it > 0L }?.let {
+                            add(stringResource(Res.string.downloads_speed, formatBytes(it)))
+                        }
+                    }
+                }
+                if (entry.queuedCount > 0) {
+                    add(stringResource(Res.string.downloads_queued_count, entry.queuedCount))
+                }
+                if (entry.pausedCount > 0) {
+                    add(stringResource(Res.string.downloads_paused_count, entry.pausedCount))
+                }
+            }
+            if (primaryParts.isNotEmpty()) {
+                StatusText(text = primaryParts.joinToString(DownloadTextSeparator))
+            }
+            if (entry.failedCount > 0) {
+                StatusText(
+                    text = stringResource(Res.string.downloads_failed_count, entry.failedCount),
+                    color = tokens.colors.danger,
+                )
             }
         },
         trailing = {
