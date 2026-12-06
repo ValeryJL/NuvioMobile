@@ -2209,6 +2209,8 @@ object WatchProgressRepository {
         return activeProgressProvider()?.isHiddenFromProgress(contentId) == true
     }
 
+    fun showIdSiblings(): Map<String, Set<String>> = activeProgressProvider()?.showIdSiblings().orEmpty()
+
     fun activeProviderOwnsCompletedHistoryProjection(): Boolean =
         activeProgressProvider()?.ownsCompletedHistoryProjection == true
 
