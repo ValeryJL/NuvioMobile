@@ -23,12 +23,53 @@ import nuvio.composeapp.generated.resources.Res
 import nuvio.composeapp.generated.resources.player_engine_switching_automatic_message
 import nuvio.composeapp.generated.resources.player_engine_switching_manual_message
 import kotlin.math.abs
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
+
+internal val PlayerPendingSeekWindow = 1_500.milliseconds
+
+internal fun playbackProgressPercentForSnapshot(snapshot: PlayerPlaybackSnapshot): Float {
+    if (snapshot.isEnded && !isShortPlaceholderDuration(snapshot.durationMs)) return 100f
+    val duration = snapshot.durationMs.takeIf { it > 0L } ?: return 0f
+    return ((snapshot.positionMs.toFloat() / duration.toFloat()) * 100f).coerceIn(0f, 100f)
+}
+
+internal fun resolveEffectivePlaybackSnapshot(
+    snapshot: PlayerPlaybackSnapshot,
+    scrubbingPositionMs: Long?,
+    pendingSeekTargetMs: Long?,
+): PlayerPlaybackSnapshot {
+    if (snapshot.isEnded) return snapshot
+    val targetMs = scrubbingPositionMs ?: pendingSeekTargetMs ?: return snapshot
+    val clamped = targetMs.coerceAtLeast(0L).let { ms ->
+        if (snapshot.durationMs > 0L) ms.coerceAtMost(snapshot.durationMs) else ms
+    }
+    return snapshot.copy(positionMs = clamped)
+}
+
+internal fun PlayerScreenRuntime.recordPendingSeekTarget(targetPositionMs: Long) {
+    val clamped = targetPositionMs.coerceAtLeast(0L).let { ms ->
+        if (playbackSnapshot.durationMs > 0L) ms.coerceAtMost(playbackSnapshot.durationMs) else ms
+    }
+    pendingSeekTarget = clamped to TimeSource.Monotonic.markNow()
+}
+
+internal fun PlayerScreenRuntime.effectivePlaybackSnapshot(): PlayerPlaybackSnapshot {
+    val recentSeekTargetMs = pendingSeekTarget
+        ?.takeIf { (_, mark) -> mark.elapsedNow() < PlayerPendingSeekWindow }
+        ?.first
+    return resolveEffectivePlaybackSnapshot(
+        snapshot = playbackSnapshot,
+        scrubbingPositionMs = scrubbingPositionMs,
+        pendingSeekTargetMs = recentSeekTargetMs,
+    )
+}
 
 internal fun PlayerScreenRuntime.finishTimelineScrub(positionMs: Long) {
     lastManualSkipSeekPositions = playbackSnapshot.positionMs to positionMs
     isScrubbingTimeline = false
     scrubbingPositionMs = positionMs.takeIf { playbackSnapshot.isLoading }
+    recordPendingSeekTarget(positionMs)
 }
 
 internal fun PlayerScreenRuntime.updatePlaybackSnapshot(
@@ -44,6 +85,14 @@ internal fun PlayerScreenRuntime.updatePlaybackSnapshot(
     }
     playbackSnapshotKey = playbackKey
     playbackSnapshotMark = TimeSource.Monotonic.markNow()
+    val activePendingSeek = pendingSeekTarget
+    if (activePendingSeek != null && !snapshot.isLoading && (
+            snapshot.isEnded ||
+                abs(snapshot.positionMs - activePendingSeek.first) <= 1_000L
+            )
+    ) {
+        pendingSeekTarget = null
+    }
     val targetPositionMs = scrubbingPositionMs ?: return true
     if (!isScrubbingTimeline && (
             !snapshot.isLoading || snapshot.isEnded ||
@@ -159,6 +208,7 @@ internal fun PlayerScreenRuntime.resetIdentityStateIfNeeded() {
             (activeInitialProgressFraction == null || activeInitialProgressFraction!! <= 0f)
         lastProgressPersistEpochMs = 0L
         previousIsPlaying = false
+        pendingSeekTarget = null
         pendingSeekScrobbleRestart = false
         trackPreferenceRestoreApplied = false
         preferredAudioSelectionApplied = false
@@ -190,11 +240,7 @@ internal fun PlayerScreenRuntime.resetAddonSubtitlesIfSourceChanged() {
 
 internal fun PlayerScreenRuntime.currentPlaybackProgressPercent(
     snapshot: PlayerPlaybackSnapshot = playbackSnapshot,
-): Float {
-    val duration = snapshot.durationMs.takeIf { it > 0L } ?: return 0f
-    return ((snapshot.positionMs.toFloat() / duration.toFloat()) * 100f)
-        .coerceIn(0f, 100f)
-}
+): Float = playbackProgressPercentForSnapshot(snapshot)
 
 internal data class TrackingScrobbleItemInputs(
     val contentType: String,
@@ -307,9 +353,11 @@ private fun PlayerScreenRuntime.emitTrackingScrobbleTerminal(
     scrobbleStartRequestGeneration += 1L
 }
 
-internal fun PlayerScreenRuntime.emitStopScrobbleForCurrentProgress() {
-    if (isShortPlaceholderDuration(playbackSnapshot.durationMs)) return
-    val progressPercent = currentPlaybackProgressPercent()
+internal fun PlayerScreenRuntime.emitStopScrobbleForCurrentProgress(
+    snapshot: PlayerPlaybackSnapshot = effectivePlaybackSnapshot(),
+) {
+    if (isShortPlaceholderDuration(snapshot.durationMs)) return
+    val progressPercent = currentPlaybackProgressPercent(snapshot)
     if (!shouldSendStopScrobble(hasRequestedScrobbleStartForCurrentItem, progressPercent)) {
         return
     }
@@ -411,9 +459,10 @@ internal fun PlayerScreenRuntime.resendAddonPlayerStateAfterSeek() {
 internal fun PlayerScreenRuntime.flushWatchProgress(
     scrobbleAction: TrackingScrobbleAction = TrackingScrobbleAction.STOP,
 ) {
+    val snapshot = effectivePlaybackSnapshot()
     when (scrobbleAction) {
-        TrackingScrobbleAction.PAUSE -> emitTrackingScrobblePause()
-        TrackingScrobbleAction.STOP -> emitStopScrobbleForCurrentProgress()
+        TrackingScrobbleAction.PAUSE -> emitTrackingScrobblePause(currentPlaybackProgressPercent(snapshot))
+        TrackingScrobbleAction.STOP -> emitStopScrobbleForCurrentProgress(snapshot)
         TrackingScrobbleAction.START -> Unit
     }
     when (scrobbleAction) {
@@ -423,7 +472,7 @@ internal fun PlayerScreenRuntime.flushWatchProgress(
     }
     WatchProgressRepository.flushPlaybackProgress(
         session = playbackSession,
-        snapshot = playbackSnapshot,
+        snapshot = snapshot,
     )
 }
 
@@ -432,14 +481,15 @@ internal fun PlayerScreenRuntime.scheduleProgressSyncAfterSeek() {
     seekProgressSyncJob?.cancel()
     seekProgressSyncJob = scope.launch {
         delay(PlayerSeekProgressSyncDebounceMs)
-        if (isShortPlaceholderDuration(playbackSnapshot.durationMs)) return@launch
+        val snapshot = effectivePlaybackSnapshot()
+        if (isShortPlaceholderDuration(snapshot.durationMs)) return@launch
         WatchProgressRepository.upsertPlaybackProgress(
             session = playbackSession,
-            snapshot = playbackSnapshot,
+            snapshot = snapshot,
         )
         resendAddonPlayerStateAfterSeek()
 
-        val progressPercent = currentPlaybackProgressPercent()
+        val progressPercent = currentPlaybackProgressPercent(snapshot)
         if (
             !shouldUpdateTrackingScrobbleAfterSeek(
                 hasActiveScrobble = hasRequestedScrobbleStartForCurrentItem,

@@ -11,7 +11,6 @@ import kotlinx.coroutines.launch
 import nuvio.composeapp.generated.resources.*
 import kotlin.math.abs
 import kotlin.math.roundToInt
-import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
 
 internal data class PlayerSurfaceGestureCallbacks(
@@ -196,7 +195,7 @@ internal fun PlayerScreenRuntime.setPlaybackPlaying(playing: Boolean) {
     if (playing) playerController?.play() else playerController?.pause()
     // A seek issued just before may not be reflected in the playback snapshot yet.
     val positionMs = pendingSeekTarget
-        ?.takeIf { (_, mark) -> mark.elapsedNow() < PendingSeekWindow }
+        ?.takeIf { (_, mark) -> mark.elapsedNow() < PlayerPendingSeekWindow }
         ?.first
         ?: currentPlaybackPositionMs()
     publishPartyPlayback(positionMs = if (restart) 0L else positionMs)
@@ -204,14 +203,14 @@ internal fun PlayerScreenRuntime.setPlaybackPlaying(playing: Boolean) {
 
 internal fun PlayerScreenRuntime.seekBy(offsetMs: Long) {
     val fromMs = pendingSeekTarget
-        ?.takeIf { (_, mark) -> mark.elapsedNow() < PendingSeekWindow }
+        ?.takeIf { (_, mark) -> mark.elapsedNow() < PlayerPendingSeekWindow }
         ?.first
         ?: currentPlaybackPositionMs()
     val requestedMs = (fromMs + offsetMs).coerceAtLeast(0L)
         .let { if (playbackSnapshot.durationMs > 0L) it.coerceAtMost(playbackSnapshot.durationMs) else it }
     val targetMs = if (isPartyControlLocked) ownSeekTarget(requestedMs) ?: return else requestedMs
     lastManualSkipSeekPositions = fromMs to targetMs
-    pendingSeekTarget = targetMs to TimeSource.Monotonic.markNow()
+    recordPendingSeekTarget(targetMs)
     if (isPartySynced) playerController?.seekTo(targetMs) else playerController?.seekBy(offsetMs)
     scheduleProgressSyncAfterSeek()
     publishPartyPlayback(positionMs = targetMs)
@@ -247,6 +246,7 @@ internal fun PlayerScreenRuntime.handleDoubleTapSeek(direction: PlayerSeekDirect
     val targetPositionMs = if (isPartyControlLocked) ownSeekTarget(requestedPositionMs) ?: return else requestedPositionMs
     accumulatedSeekState = nextState
     lastManualSkipSeekPositions = currentPositionMs to targetPositionMs
+    recordPendingSeekTarget(targetPositionMs)
     playerController?.seekTo(targetPositionMs)
     scheduleProgressSyncAfterSeek()
     publishPartyPlayback(positionMs = targetPositionMs)
@@ -370,11 +370,10 @@ internal fun PlayerScreenRuntime.rememberSurfaceGestureCallbacks(): PlayerSurfac
                 requestedPositionMs
             }
             lastManualSkipSeekPositions = playbackSnapshot.positionMs to targetPositionMs
+            recordPendingSeekTarget(targetPositionMs)
             playerController?.seekTo(targetPositionMs)
             scheduleProgressSyncAfterSeek()
             publishPartyPlayback(positionMs = targetPositionMs)
         },
     )
 }
-
-private val PendingSeekWindow = 1_500.milliseconds

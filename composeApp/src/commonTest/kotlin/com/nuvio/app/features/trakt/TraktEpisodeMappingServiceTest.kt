@@ -1,5 +1,9 @@
 package com.nuvio.app.features.trakt
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -199,6 +203,83 @@ class TraktEpisodeMappingServiceTest {
         )
 
         assertNull(mapped)
+    }
+
+    @Test
+    fun `InFlightEpisodeListStore does not deadlock second caller when first caller is cancelled`() = kotlinx.coroutines.runBlocking {
+        val store = InFlightEpisodeListStore()
+        val fetchStarted = CompletableDeferred<Unit>()
+        val releaseFetch = CompletableDeferred<Unit>()
+        var attempts = 0
+
+        val firstJob = launch {
+            store.getOrFetch(key = "show", timeoutMs = 5_000L) {
+                attempts += 1
+                fetchStarted.complete(Unit)
+                releaseFetch.await()
+                listOf(episode(1, 3))
+            }
+        }
+
+        fetchStarted.await()
+        val secondCaller = async {
+            store.getOrFetch(key = "show", timeoutMs = 5_000L) {
+                error("Second caller should join the active flight")
+            }
+        }
+        delay(20L)
+        firstJob.cancel()
+        releaseFetch.complete(Unit)
+
+        assertEquals(listOf(episode(1, 3)), secondCaller.await())
+        assertEquals(1, attempts)
+        val cachedCaller = store.getOrFetch(key = "show", timeoutMs = 5_000L) {
+            error("Cached episodes should be reused")
+        }
+        assertEquals(listOf(episode(1, 3)), cachedCaller)
+    }
+
+    @Test
+    fun `InFlightEpisodeListStore does not cache empty results and retries next caller`() = kotlinx.coroutines.runBlocking {
+        val store = InFlightEpisodeListStore()
+        var attempts = 0
+
+        val firstResult = store.getOrFetch(key = "show", timeoutMs = 5_000L) {
+            attempts += 1
+            emptyList()
+        }
+        val secondResult = store.getOrFetch(key = "show", timeoutMs = 5_000L) {
+            attempts += 1
+            listOf(episode(1, 1))
+        }
+        val thirdResult = store.getOrFetch(key = "show", timeoutMs = 5_000L) {
+            error("Non-empty result should be cached")
+        }
+
+        assertTrue(firstResult.isEmpty())
+        assertEquals(listOf(episode(1, 1)), secondResult)
+        assertEquals(listOf(episode(1, 1)), thirdResult)
+        assertEquals(2, attempts)
+    }
+
+    @Test
+    fun `InFlightEpisodeListStore times out hung fetch without deadlocking subsequent calls`() = kotlinx.coroutines.runBlocking {
+        val store = InFlightEpisodeListStore()
+        var attempts = 0
+
+        val timedOut = store.getOrFetch(key = "show", timeoutMs = 50L) {
+            attempts += 1
+            CompletableDeferred<Unit>().await()
+            listOf(episode(1, 1))
+        }
+        val recovered = store.getOrFetch(key = "show", timeoutMs = 1_000L) {
+            attempts += 1
+            listOf(episode(2, 4))
+        }
+
+        assertTrue(timedOut.isEmpty())
+        assertEquals(listOf(episode(2, 4)), recovered)
+        assertEquals(2, attempts)
     }
 
     private fun episode(

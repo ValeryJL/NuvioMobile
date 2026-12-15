@@ -165,4 +165,7 @@ interface TrackingProgressProvider {
     fun normalizeParentContentId(parentContentId: String, videoId: String?): String = parentContentId
     suspend fun refreshEpisodeProgress(contentId: String, forceRefresh: Boolean) = Unit
     fun isHiddenFromProgress(contentId: String): Boolean = false
+    fun isEntryConfirmedWatchedRemotely(entry: WatchProgressEntry): Boolean = false
+    suspend fun syncPendingOfflineCompletions(profileId: Int, entries: List<WatchProgressEntry>): Set<String> = emptySet()
+    fun bindPendingOfflineCompletionLookup(lookup: (WatchProgressEntry) -> Boolean) = Unit
 }

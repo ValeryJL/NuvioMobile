@@ -12,6 +12,8 @@ import com.nuvio.app.features.tracking.TrackingScrobbleAction
 import com.nuvio.app.features.tracking.TrackingScrobbleEvent
 import com.nuvio.app.features.tracking.TrackingScrobbler
 import com.nuvio.app.features.tracking.TrackingSeekScrobblePolicy
+import com.nuvio.app.features.tracking.WatchProgressSource
+import com.nuvio.app.features.watched.WatchedRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.serialization.SerialName
@@ -97,7 +99,7 @@ internal object TraktScrobbleRepository : TrackingScrobbler {
     private var lastScrobbleStamp: ScrobbleStamp? = null
     private val minSendIntervalMs = 8_000L
     private val progressWindow = 1.5f
-    private val maxStopRetries = 2
+    private val maxStopRetries = 3
     private val retryDelayMs = 1_500L
     private val serverOverloadedRetryDelayMs = 5_000L
 
@@ -255,15 +257,22 @@ internal object TraktScrobbleRepository : TrackingScrobbler {
             }
         }
 
-        val attempts = if (action == "stop") maxStopRetries + 1 else 1
+        val attempts = when (action) {
+            "stop" -> maxStopRetries + 1
+            "pause" -> 2
+            else -> 1
+        }
+        var activeHeaders = requestHeaders
+        var retriedUnauthorized = false
         var wasSent = false
-        for (attempt in 1..attempts) {
+        var attempt = 1
+        while (attempt <= attempts) {
             val response = runCatching {
                 httpRequestRaw(
                     method = "POST",
                     url = url,
                     body = requestBody,
-                    headers = requestHeaders,
+                    headers = activeHeaders,
                 )
             }.onFailure { error ->
                 if (error is CancellationException) throw error
@@ -275,6 +284,7 @@ internal object TraktScrobbleRepository : TrackingScrobbler {
             if (response == null) {
                 if (attempt < attempts) {
                     delay(retryDelayMs * attempt)
+                    attempt += 1
                     continue
                 }
                 return
@@ -302,21 +312,49 @@ internal object TraktScrobbleRepository : TrackingScrobbler {
                 }
             }
 
-            if (response.status in 200..299 || response.status == 409) {
-                wasSent = true
-                break
-            }
+            val retryAfterHeader = response.headers.entries
+                .firstOrNull { (name, _) -> name.equals("retry-after", ignoreCase = true) }
+                ?.value
+            when (
+                val decision = evaluateTraktScrobbleResponse(
+                    status = response.status,
+                    attempt = attempt,
+                    maxAttempts = attempts,
+                    canRefreshUnauthorized = !retriedUnauthorized,
+                    retryAfterHeader = retryAfterHeader,
+                )
+            ) {
+                TraktScrobbleRetryDecision.Accept -> {
+                    wasSent = true
+                    break
+                }
 
-            if (response.status in 500..599 && attempt < attempts) {
-                val delayMs = if (response.status in 502..504) serverOverloadedRetryDelayMs else retryDelayMs * attempt
-                delay(delayMs)
-                continue
-            }
+                TraktScrobbleRetryDecision.RefreshUnauthorized -> {
+                    retriedUnauthorized = true
+                    val refreshedHeaders = TraktAuthRepository.refreshAuthorizedHeadersAfterUnauthorized(
+                        failedAuthorizationHeader = activeHeaders["Authorization"],
+                        profileId = profileId,
+                    ) ?: return
+                    activeHeaders = mapOf(
+                        "Accept" to "application/json",
+                        "Content-Type" to "application/json",
+                    ) + refreshedHeaders
+                    continue
+                }
 
-            log.w {
-                "Failed Trakt scrobble $action: HTTP ${response.status} ${response.statusText.ifBlank { "<no-status-text>" }}"
+                is TraktScrobbleRetryDecision.Retry -> {
+                    delay(decision.delayMs)
+                    attempt += 1
+                    continue
+                }
+
+                TraktScrobbleRetryDecision.Fail -> {
+                    log.w {
+                        "Failed Trakt scrobble $action: HTTP ${response.status} ${response.statusText.ifBlank { "<no-status-text>" }}"
+                    }
+                    return
+                }
             }
-            return
         }
 
         if (!wasSent) return
@@ -330,11 +368,24 @@ internal object TraktScrobbleRepository : TrackingScrobbler {
         )
 
         if (action == "stop") {
+            TraktWatchedShowSnapshotRepository.clear()
             runCatching { TraktProgressRepository.invalidateAndRefresh() }
                 .onFailure { error ->
                     if (error is CancellationException) throw error
                     log.w { "Failed to refresh Trakt progress after stop: ${error.message}" }
                 }
+            if (clampedProgress >= 80f) {
+                runCatching {
+                    WatchedRepository.refreshForSource(
+                        profileId = profileId,
+                        source = WatchProgressSource.TRAKT,
+                        forceSnapshot = true,
+                    )
+                }.onFailure { error ->
+                    if (error is CancellationException) throw error
+                    log.w { "Failed to refresh watched items after completion stop: ${error.message}" }
+                }
+            }
         }
     }
 
@@ -372,16 +423,20 @@ internal object TraktScrobbleRepository : TrackingScrobbler {
 
     private fun shouldSkip(profileId: Int, action: String, itemKey: String, progress: Float): Boolean {
         val last = lastScrobbleStamp ?: return false
-        val now = TraktPlatformClock.nowEpochMs()
-        val isSameWindow = now - last.timestampMs < minSendIntervalMs
-        val isSameProfile = last.profileId == profileId
-        val isSameAction = last.action == action
-        val isSameItem = last.itemKey == itemKey
-        val isNearProgress = abs(last.progress - progress) <= progressWindow
-        if (action == "stop" && last.action == "start" && isSameItem && isSameProfile) {
-            return false
-        }
-        return isSameWindow && isSameProfile && isSameAction && isSameItem && isNearProgress
+        return shouldSkipScrobble(
+            lastProfileId = last.profileId,
+            lastAction = last.action,
+            lastItemKey = last.itemKey,
+            lastProgress = last.progress,
+            lastTimestampMs = last.timestampMs,
+            profileId = profileId,
+            action = action,
+            itemKey = itemKey,
+            progress = progress,
+            nowMs = TraktPlatformClock.nowEpochMs(),
+            minSendIntervalMs = minSendIntervalMs,
+            progressWindow = progressWindow,
+        )
     }
 
     private fun Map<String, String>.redactedForLogs(): Map<String, String> =
@@ -416,6 +471,63 @@ internal object TraktScrobbleRepository : TrackingScrobbler {
             tmdb = tmdb,
         )
     }
+}
+
+internal sealed interface TraktScrobbleRetryDecision {
+    data object Accept : TraktScrobbleRetryDecision
+    data object RefreshUnauthorized : TraktScrobbleRetryDecision
+    data class Retry(val delayMs: Long) : TraktScrobbleRetryDecision
+    data object Fail : TraktScrobbleRetryDecision
+}
+
+internal fun evaluateTraktScrobbleResponse(
+    status: Int,
+    attempt: Int,
+    maxAttempts: Int,
+    canRefreshUnauthorized: Boolean,
+    retryAfterHeader: String?,
+): TraktScrobbleRetryDecision = when {
+    status in 200..299 || status == 409 -> TraktScrobbleRetryDecision.Accept
+    status == 401 && canRefreshUnauthorized -> TraktScrobbleRetryDecision.RefreshUnauthorized
+    status == 429 && attempt < maxAttempts -> TraktScrobbleRetryDecision.Retry(
+        maxOf(
+            1_100L,
+            traktWatchedRetryDelayMs(attempt = attempt - 1, retryAfterSeconds = retryAfterHeader),
+        ),
+    )
+    status in 500..599 && attempt < maxAttempts -> TraktScrobbleRetryDecision.Retry(
+        if (status in 502..504) 5_000L else 1_500L * attempt,
+    )
+    else -> TraktScrobbleRetryDecision.Fail
+}
+
+internal fun shouldSkipScrobble(
+    lastProfileId: Int,
+    lastAction: String,
+    lastItemKey: String,
+    lastProgress: Float,
+    lastTimestampMs: Long,
+    profileId: Int,
+    action: String,
+    itemKey: String,
+    progress: Float,
+    nowMs: Long,
+    minSendIntervalMs: Long = 8_000L,
+    progressWindow: Float = 1.5f,
+): Boolean {
+    val isSameWindow = nowMs - lastTimestampMs < minSendIntervalMs
+    val isSameProfile = lastProfileId == profileId
+    val isSameAction = lastAction == action
+    val isSameItem = lastItemKey == itemKey
+    val isNearProgress = abs(lastProgress - progress) <= progressWindow
+    if (action == "stop" && lastAction == "start" && isSameItem && isSameProfile) {
+        return false
+    }
+    val crossesCompletionThreshold = (lastProgress < 80f) != (progress < 80f)
+    if (action == "stop" && crossesCompletionThreshold) {
+        return false
+    }
+    return isSameWindow && isSameProfile && isSameAction && isSameItem && isNearProgress
 }
 
 private fun Long.toTraktIntOrNull(): Int? = takeIf { value -> value in 1L..Int.MAX_VALUE.toLong() }?.toInt()

@@ -547,4 +547,27 @@ class WatchProgressRulesTest {
             source = source,
             progressKey = progressKey,
         )
+
+    @Test
+    fun `local completion beats older Trakt playback within 1s window`() {
+        val playback = entry(
+            videoId = "show:1:3",
+            parentMetaId = "show",
+            seasonNumber = 1,
+            episodeNumber = 3,
+            lastUpdatedEpochMs = 10_000L,
+            isCompleted = false,
+            progressPercent = 72f,
+            source = WatchProgressSourceTraktPlayback,
+        )
+        val localCompleted = playback.copy(
+            lastUpdatedEpochMs = 10_500L,
+            isCompleted = true,
+            progressPercent = 100f,
+            source = WatchProgressSourceLocal,
+        )
+
+        assertTrue(shouldReplaceProgressSnapshotEntry(existing = playback, candidate = localCompleted))
+        assertFalse(shouldReplaceProgressSnapshotEntry(existing = localCompleted, candidate = playback))
+    }
 }

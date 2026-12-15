@@ -174,8 +174,14 @@ internal fun shouldReplaceProgressSnapshotEntry(
     if (existingInProgress != candidateInProgress) {
         val inProgressEntry = if (candidateInProgress) normalizedCandidate else normalizedExisting
         val completedEntry = if (candidateInProgress) normalizedExisting else normalizedCandidate
-        val inProgressIsCurrentEnough =
+        val usesRemoteHistoryTolerance =
+            completedEntry.source == WatchProgressSourceTraktHistory ||
+                completedEntry.source == WatchProgressSourceTraktShowProgress
+        val inProgressIsCurrentEnough = if (usesRemoteHistoryTolerance) {
             inProgressEntry.lastUpdatedEpochMs >= completedEntry.lastUpdatedEpochMs - WatchProgressSnapshotConflictToleranceMs
+        } else {
+            inProgressEntry.lastUpdatedEpochMs > completedEntry.lastUpdatedEpochMs
+        }
         return if (candidateInProgress) inProgressIsCurrentEnough else !inProgressIsCurrentEnough
     }
     if (!existingInProgress && !candidateInProgress) {

@@ -61,6 +61,7 @@ private const val TRAKT_GET_MAX_ATTEMPTS = 3
 private const val EPISODE_PROGRESS_CACHE_TTL_MS = 30L * 60L * 1000L
 private const val EPISODE_PROGRESS_FETCH_THROTTLE_MS = 60L * 1000L
 private const val OPTIMISTIC_PROGRESS_TTL_MS = 3L * 60L * 1000L
+private const val MAX_PROTECTED_OFFLINE_COMPLETION_AGE_MS = 24L * 60L * 60L * 1_000L
 private const val MILLIS_PER_DAY = 24L * 60L * 60L * 1000L
 private const val AMBIGUOUS_ID_MARKER = "__ambiguous__"
 
@@ -111,6 +112,11 @@ object TraktProgressRepository {
     private var watchedShowEpisodesById: Map<String, Set<Pair<Int, Int>>> = emptyMap()
     private var showIdToTraktPathId: Map<String, String> = emptyMap()
     private var showIdSiblingsMap: Map<String, Set<String>> = emptyMap()
+    private var pendingOfflineCompletionLookup: (WatchProgressEntry) -> Boolean = { false }
+
+    internal fun setPendingOfflineCompletionLookup(lookup: (WatchProgressEntry) -> Boolean) {
+        pendingOfflineCompletionLookup = lookup
+    }
 
     fun getShowIdSiblings(): Map<String, Set<String>> = showIdSiblingsMap
 
@@ -239,6 +245,7 @@ object TraktProgressRepository {
     suspend fun invalidateAndRefresh() {
         ensureLoaded()
         invalidateInFlightRefreshes()
+        TraktWatchedShowSnapshotRepository.clear()
         resetActivitySnapshot()
         episodeProgressMutex.withLock {
             episodeProgressFetchedAtMsByContentId.clear()
@@ -246,6 +253,110 @@ object TraktProgressRepository {
             inFlightEpisodeProgressContentIds.clear()
         }
         refreshNow()
+    }
+
+    internal suspend fun deleteStalePlaybackEntriesForCompleted(
+        headers: Map<String, String>,
+        entries: List<WatchProgressEntry>,
+    ) {
+        if (entries.isEmpty()) return
+        val normalized = entries.map(WatchProgressEntry::normalizedCompletion)
+        val completedMovies = normalized.filter { it.seasonNumber == null && it.episodeNumber == null }
+        val completedEpisodes = normalized.filter { it.seasonNumber != null && it.episodeNumber != null }
+
+        fun matchesMedia(ids: TraktExternalIds?, title: String?, targetCandidateIds: Set<String>): Boolean {
+            val normalizedId = normalizeTraktContentId(ids, fallback = title)
+            if (normalizedId in targetCandidateIds) return true
+            return watchedShowLookupKeys(ids).any { it in targetCandidateIds }
+        }
+
+        if (completedMovies.isNotEmpty()) {
+            val playbackMovies = runCatching {
+                json.decodeFromString<List<TraktPlaybackItem>>(
+                    executeTraktGetText(
+                        url = "$BASE_URL/sync/playback/movies",
+                        headers = headers,
+                    ),
+                )
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+            }.getOrDefault(emptyList())
+
+            val movieCandidateSets = completedMovies.map { candidateContentIds(it.parentMetaId) }
+            playbackMovies
+                .filter { item ->
+                    val progress = normalizeTraktProgressPercent(item.progress) ?: 0f
+                    progress < TRAKT_COMPLETION_PERCENT_THRESHOLD &&
+                        movieCandidateSets.any { candidateIds ->
+                            matchesMedia(item.movie?.ids, item.movie?.title, candidateIds)
+                        }
+                }
+                .mapNotNull { it.id }
+                .distinct()
+                .forEach { playbackId ->
+                    runCatching {
+                        httpRequestRaw(
+                            method = "DELETE",
+                            url = "$BASE_URL/sync/playback/$playbackId",
+                            headers = headers,
+                            body = "",
+                        )
+                    }.onFailure { error ->
+                        if (error is CancellationException) throw error
+                        log.w { "Failed to delete stale Trakt movie playback $playbackId: ${error.message}" }
+                    }
+                }
+        }
+
+        if (completedEpisodes.isNotEmpty()) {
+            val playbackEpisodes = runCatching {
+                json.decodeFromString<List<TraktPlaybackItem>>(
+                    executeTraktGetText(
+                        url = "$BASE_URL/sync/playback/episodes",
+                        headers = headers,
+                    ),
+                )
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+            }.getOrDefault(emptyList())
+
+            val episodeTargets = completedEpisodes.map { entry ->
+                Triple(
+                    candidateContentIds(entry.parentMetaId),
+                    entry.seasonNumber,
+                    entry.episodeNumber,
+                )
+            }
+            playbackEpisodes
+                .filter { item ->
+                    val progress = normalizeTraktProgressPercent(item.progress) ?: 0f
+                    val season = item.episode?.season
+                    val number = item.episode?.number
+                    progress < TRAKT_COMPLETION_PERCENT_THRESHOLD &&
+                        season != null &&
+                        number != null &&
+                        episodeTargets.any { (candidateIds, targetSeason, targetNumber) ->
+                            season == targetSeason &&
+                                number == targetNumber &&
+                                matchesMedia(item.show?.ids, item.show?.title, candidateIds)
+                        }
+                }
+                .mapNotNull { it.id }
+                .distinct()
+                .forEach { playbackId ->
+                    runCatching {
+                        httpRequestRaw(
+                            method = "DELETE",
+                            url = "$BASE_URL/sync/playback/$playbackId",
+                            headers = headers,
+                            body = "",
+                        )
+                    }.onFailure { error ->
+                        if (error is CancellationException) throw error
+                        log.w { "Failed to delete stale Trakt episode playback $playbackId: ${error.message}" }
+                    }
+                }
+        }
     }
 
     suspend fun refreshEpisodeProgress(
@@ -550,6 +661,13 @@ object TraktProgressRepository {
         return state.hasLoadedRemoteProgress && state.errorMessage == null
     }
 
+    private fun isProtectedPendingCompletion(entry: WatchProgressEntry, now: Long): Boolean {
+        val normalized = entry.normalizedCompletion()
+        if (!normalized.isEffectivelyCompleted) return false
+        if (now - normalized.lastUpdatedEpochMs > MAX_PROTECTED_OFFLINE_COMPLETION_AGE_MS) return false
+        return pendingOfflineCompletionLookup(normalized)
+    }
+
     private fun activeOptimisticEntries(
         now: Long = TraktPlatformClock.nowEpochMs(),
     ): List<WatchProgressEntry> {
@@ -558,7 +676,9 @@ object TraktProgressRepository {
         if (!shouldExpireOptimisticEntries()) {
             return current.values.map { it.progress }
         }
-        val active = current.filterValues { entry -> entry.expiresAtMs > now }
+        val active = current.filterValues { entry ->
+            entry.expiresAtMs > now || isProtectedPendingCompletion(entry.progress, now)
+        }
         if (active.size != current.size) {
             optimisticProgress.value = active
         }
@@ -570,7 +690,9 @@ object TraktProgressRepository {
         val expireStale = shouldExpireOptimisticEntries()
         optimisticProgress.update { current ->
             val active = if (expireStale) {
-                current.filterValues { optimistic -> optimistic.expiresAtMs > now }.toMutableMap()
+                current.filterValues { optimistic ->
+                    optimistic.expiresAtMs > now || isProtectedPendingCompletion(optimistic.progress, now)
+                }.toMutableMap()
             } else {
                 current.toMutableMap()
             }
@@ -600,13 +722,60 @@ object TraktProgressRepository {
         val expireStale = shouldExpireOptimisticEntries()
         optimisticProgress.update { current ->
             current.filter { (videoId, optimistic) ->
-                if (expireStale && optimistic.expiresAtMs <= now) return@filter false
-                val remoteEntry = remoteByVideoId[videoId] ?: return@filter true
-                !remoteConfirmsOptimisticEntry(
-                    remote = remoteEntry,
-                    optimistic = optimistic.progress,
-                )
+                val protectedPending = isProtectedPendingCompletion(optimistic.progress, now)
+                if (expireStale && optimistic.expiresAtMs <= now && !protectedPending) return@filter false
+                val remoteEntry = remoteByVideoId[videoId]
+                if (remoteEntry != null && remoteConfirmsOptimisticEntry(remote = remoteEntry, optimistic = optimistic.progress)) {
+                    return@filter false
+                }
+                if (optimistic.progress.normalizedCompletion().isEffectivelyCompleted &&
+                    isEntryConfirmedWatchedRemotely(optimistic.progress)
+                ) {
+                    return@filter false
+                }
+                true
             }
+        }
+    }
+
+    internal fun isEntryConfirmedWatchedRemotely(entry: WatchProgressEntry): Boolean {
+        val normalized = entry.normalizedCompletion()
+        val season = normalized.seasonNumber
+        val episode = normalized.episodeNumber
+        val candidateIds = candidateContentIds(normalized.parentMetaId)
+        if (season != null && episode != null) {
+            val watchedMatch = candidateIds.any { id ->
+                watchedShowEpisodesById[id]?.contains(season to episode) == true
+            }
+            if (watchedMatch) return true
+        }
+        val normalizedVideoId = normalized.videoId.trim()
+        return remoteEntriesSnapshot.any { rawRemote ->
+            val remote = rawRemote.normalizedCompletion()
+            if (!remote.isEffectivelyCompleted || remote.source == WatchProgressSourceTraktPlayback) {
+                return@any false
+            }
+            val sameContent = remote.parentMetaId.trim() in candidateIds ||
+                (normalizedVideoId.isNotBlank() && remote.videoId.trim() == normalizedVideoId)
+            if (!sameContent) return@any false
+            if (season != null && episode != null) {
+                remote.seasonNumber == season && remote.episodeNumber == episode
+            } else {
+                remote.seasonNumber == null && remote.episodeNumber == null
+            }
+        }
+    }
+
+    private fun candidateContentIds(contentId: String): Set<String> {
+        val trimmed = contentId.trim()
+        if (trimmed.isBlank()) return emptySet()
+        val parsed = parseTraktContentIds(trimmed)
+        return buildSet {
+            add(trimmed)
+            parsed.imdb?.takeIf { it.isNotBlank() }?.let { add(it) }
+            parsed.tmdb?.let { add("tmdb:$it") }
+            parsed.trakt?.let { add("trakt:$it") }
+            showIdSiblingsMap[trimmed]?.forEach { add(it) }
         }
     }
 

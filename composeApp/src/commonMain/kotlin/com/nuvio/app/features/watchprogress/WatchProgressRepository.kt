@@ -26,6 +26,7 @@ import com.nuvio.app.features.tracking.effectiveWatchProgressSource
 import com.nuvio.app.features.tracking.providerId
 import com.nuvio.app.features.trakt.TraktSettingsRepository
 import com.nuvio.app.features.watched.WatchedItem
+import com.nuvio.app.features.watched.WatchedRepository
 import com.nuvio.app.features.watching.application.WatchingActions
 import com.nuvio.app.features.watching.sync.ProgressDeltaEvent
 import com.nuvio.app.features.watching.sync.ProgressSyncRecord
@@ -62,6 +63,7 @@ private const val WATCH_PROGRESS_DELTA_PAGE_SIZE = 900
 private const val WATCH_PROGRESS_DELTA_OPERATION_UPSERT = "upsert"
 private const val WATCH_PROGRESS_DELTA_OPERATION_DELETE = "delete"
 private const val WATCH_PROGRESS_REMOTE_WRITE_DEDUP_WINDOW_MS = 5_000L
+private const val OFFLINE_COMPLETION_FLUSH_RETRY_COOLDOWN_MS = 15_000L
 
 private data class RemoteMetadataResolutionResult(
     val key: WatchProgressMetadataKey,
@@ -296,6 +298,9 @@ object WatchProgressRepository {
     private val payloadPreload = ProfilePreload<StoredWatchProgressPayload>()
     private val providerMetadataOverlay = ProviderProgressMetadataOverlay()
     private val nuvioPullMutex = Mutex()
+    private val offlineCompletionFlushMutex = Mutex()
+    private var lastOfflineCompletionFlushProfileId = -1
+    private var lastOfflineCompletionFlushAttemptEpochMs = 0L
     private var lastSuccessfulPushEpochMs = 0L
     private var deltaCursorEventId = 0L
     private var deltaInitialized = false
@@ -305,10 +310,29 @@ object WatchProgressRepository {
     init {
         ensureTrackingProvidersRegistered()
         TrackingProviderRegistry.progressProviders().forEach { provider ->
+            provider.bindPendingOfflineCompletionLookup(::hasPendingOfflineCompletionFor)
             syncScope.launch {
                 provider.changes.collectLatest {
                     if (activeSource.providerId == provider.providerId) {
                         publish()
+                        val state = provider.snapshot()
+                        if (state.hasLoadedRemoteProgress && state.errorMessage == null) {
+                            val profileId = currentProfileId
+                            val generation = profileGeneration
+                            if (reconcileOfflineProviderEntries(state.entries, provider)) {
+                                persist()
+                            }
+                            if (hasPendingOfflineCompletedEntries()) {
+                                accountScopeSnapshot().launch {
+                                    flushPendingOfflineCompletionsIfNeeded(
+                                        provider = provider,
+                                        profileId = profileId,
+                                        operationGeneration = generation,
+                                        bypassCooldown = false,
+                                    )
+                                }
+                            }
+                        }
                         if (hasLoaded && !provider.providesCompleteMetadata) {
                             resolveRemoteMetadata()
                         }
@@ -563,10 +587,17 @@ object WatchProgressRepository {
             if (
                 refreshed &&
                 isActiveOperation(profileId, operationGeneration) &&
-                activeSource.providerId == provider.providerId &&
-                reconcileOfflineProviderEntries(state.entries)
+                activeSource.providerId == provider.providerId
             ) {
-                persist()
+                if (reconcileOfflineProviderEntries(state.entries, provider)) {
+                    persist()
+                }
+                flushPendingOfflineCompletionsIfNeeded(
+                    provider = provider,
+                    profileId = profileId,
+                    operationGeneration = operationGeneration,
+                    bypassCooldown = force,
+                )
             }
             if (
                 isActiveOperation(profileId, operationGeneration) &&
@@ -1551,6 +1582,25 @@ object WatchProgressRepository {
             )
         ) {
             WatchingActions.onProgressEntryUpdated(entry, syncRemote = syncRemote)
+        } else if (
+            progressProvider?.ownsCompletedHistoryProjection == true &&
+            entry.isCompleted &&
+            !ServerItemRef.isServerId(entry.parentMetaId)
+        ) {
+            WatchedRepository.markWatchedLocally(
+                listOf(
+                    WatchedItem(
+                        id = entry.parentMetaId,
+                        type = entry.parentMetaType,
+                        name = entry.title,
+                        poster = entry.poster,
+                        season = entry.seasonNumber,
+                        episode = entry.episodeNumber,
+                        videoId = entry.videoId,
+                        markedAtEpochMs = entry.lastUpdatedEpochMs,
+                    ),
+                ),
+            )
         }
     }
 
@@ -2068,10 +2118,125 @@ object WatchProgressRepository {
         cached.forEach(provider::applyOptimisticProgress)
     }
 
-    private fun reconcileOfflineProviderEntries(remoteEntries: List<WatchProgressEntry>): Boolean {
+    private fun hasPendingOfflineCompletedEntries(): Boolean =
+        synchronized(entriesLock) {
+            offlineProviderEntriesByKey.values.any { entry ->
+                entry.normalizedCompletion().isEffectivelyCompleted
+            }
+        }
+
+    private fun hasPendingOfflineCompletionFor(entry: WatchProgressEntry): Boolean {
+        val normalizedTarget = entry.normalizedCompletion()
+        val targetKey = normalizedTarget.resolvedProgressKey()
+        val targetVideoId = normalizedTarget.videoId
+        val targetParentId = normalizedTarget.parentMetaId
+        val targetSeason = normalizedTarget.seasonNumber
+        val targetEpisode = normalizedTarget.episodeNumber
+        return synchronized(entriesLock) {
+            offlineProviderEntriesByKey.values.any { rawOffline ->
+                val offline = rawOffline.normalizedCompletion()
+                if (!offline.isEffectivelyCompleted) return@any false
+                offline.resolvedProgressKey() == targetKey ||
+                    offline.videoId == targetVideoId || (
+                        offline.parentMetaId == targetParentId &&
+                            offline.seasonNumber == targetSeason &&
+                            offline.episodeNumber == targetEpisode
+                        )
+            }
+        }
+    }
+
+    private suspend fun flushPendingOfflineCompletionsIfNeeded(
+        provider: TrackingProgressProvider,
+        profileId: Int,
+        operationGeneration: Long,
+        bypassCooldown: Boolean,
+    ): Boolean = offlineCompletionFlushMutex.withLock {
+        if (
+            !isActiveOperation(profileId, operationGeneration) ||
+            activeSource.providerId != provider.providerId ||
+            !isProgressProviderAvailable(provider.providerId)
+        ) {
+            return@withLock false
+        }
+        val pendingCompleted = offlineProviderEntriesSnapshot()
+            .filter { entry -> entry.normalizedCompletion().isEffectivelyCompleted }
+        if (pendingCompleted.isEmpty()) return@withLock false
+
+        val nowEpochMs = WatchProgressClock.nowEpochMs()
+        if (
+            !bypassCooldown &&
+            lastOfflineCompletionFlushProfileId == profileId &&
+            nowEpochMs - lastOfflineCompletionFlushAttemptEpochMs < OFFLINE_COMPLETION_FLUSH_RETRY_COOLDOWN_MS
+        ) {
+            return@withLock false
+        }
+        lastOfflineCompletionFlushProfileId = profileId
+        lastOfflineCompletionFlushAttemptEpochMs = nowEpochMs
+
+        val pushedKeys = try {
+            provider.syncPendingOfflineCompletions(
+                profileId = profileId,
+                entries = pendingCompleted,
+            )
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            log.w { "Failed to flush pending offline completions for ${provider.providerId.storageId}: ${error.message}" }
+            return@withLock false
+        }
+        if (pushedKeys.isEmpty()) return@withLock false
+
+        val removed = synchronized(entriesLock) {
+            var changed = false
+            pushedKeys.forEach { key ->
+                if (offlineProviderEntriesByKey.remove(key) != null) changed = true
+            }
+            changed
+        }
+        if (removed && isActiveOperation(profileId, operationGeneration)) {
+            persist()
+        }
+        if (
+            isActiveOperation(profileId, operationGeneration) &&
+            activeSource.providerId == provider.providerId
+        ) {
+            val refreshSource = activeSource
+            runCatching {
+                provider.refresh(force = true, sourceChanged = false)
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+                log.w { "Failed to refresh ${provider.providerId.storageId} after flushing offline completions: ${error.message}" }
+            }
+            runCatching {
+                WatchedRepository.refreshForSource(
+                    profileId = profileId,
+                    source = refreshSource,
+                    forceSnapshot = true,
+                )
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+                log.w { "Failed to refresh watched items after flushing offline completions: ${error.message}" }
+            }
+            publish()
+        }
+        true
+    }
+
+    private fun reconcileOfflineProviderEntries(
+        remoteEntries: List<WatchProgressEntry>,
+        provider: TrackingProgressProvider,
+    ): Boolean {
         val cached = offlineProviderEntriesSnapshot()
         if (cached.isEmpty()) return false
         val keysToRemove = cached.mapNotNull { offline ->
+            val normalizedOffline = offline.normalizedCompletion()
+            if (
+                normalizedOffline.isEffectivelyCompleted &&
+                provider.isEntryConfirmedWatchedRemotely(normalizedOffline)
+            ) {
+                return@mapNotNull offline.resolvedProgressKey()
+            }
             val match = remoteEntries.firstOrNull { remote ->
                 remote.videoId == offline.videoId || (
                     remote.parentMetaId == offline.parentMetaId &&
@@ -2080,7 +2245,6 @@ object WatchProgressRepository {
                     )
             } ?: return@mapNotNull null
             val normalizedRemote = match.normalizedCompletion()
-            val normalizedOffline = offline.normalizedCompletion()
             val remoteNewEnough = normalizedRemote.lastUpdatedEpochMs >= normalizedOffline.lastUpdatedEpochMs - 60_000L
             val confirmed = if (normalizedOffline.isEffectivelyCompleted) {
                 normalizedRemote.isEffectivelyCompleted && remoteNewEnough

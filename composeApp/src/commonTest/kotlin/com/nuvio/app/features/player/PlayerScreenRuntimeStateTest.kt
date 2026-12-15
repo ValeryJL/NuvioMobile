@@ -496,4 +496,64 @@ class PlayerScreenRuntimeStateTest {
         parentMetaId = "tt1234567",
         parentMetaType = "movie",
     )
+
+    @Test
+    fun playbackProgressPercentForSnapshot_returns100OnRealEofEvenWhenPositionLagged() {
+        assertEquals(
+            100f,
+            playbackProgressPercentForSnapshot(
+                PlayerPlaybackSnapshot(
+                    isLoading = false,
+                    isEnded = true,
+                    durationMs = 1_200_000L,
+                    positionMs = 900_000L,
+                ),
+            ),
+        )
+        assertEquals(
+            50f,
+            playbackProgressPercentForSnapshot(
+                PlayerPlaybackSnapshot(
+                    isLoading = false,
+                    isEnded = true,
+                    durationMs = 5_000L,
+                    positionMs = 2_500L,
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun resolveEffectivePlaybackSnapshot_prefersScrubThenPendingSeekUnlessEnded() {
+        val base = PlayerPlaybackSnapshot(
+            isLoading = false,
+            isEnded = false,
+            durationMs = 1_200_000L,
+            positionMs = 100_000L,
+        )
+        assertEquals(
+            900_000L,
+            resolveEffectivePlaybackSnapshot(
+                snapshot = base,
+                scrubbingPositionMs = 900_000L,
+                pendingSeekTargetMs = 1_100_000L,
+            ).positionMs,
+        )
+        assertEquals(
+            1_200_000L,
+            resolveEffectivePlaybackSnapshot(
+                snapshot = base,
+                scrubbingPositionMs = null,
+                pendingSeekTargetMs = 1_300_000L,
+            ).positionMs,
+        )
+        assertEquals(
+            100_000L,
+            resolveEffectivePlaybackSnapshot(
+                snapshot = base.copy(isEnded = true),
+                scrubbingPositionMs = 500_000L,
+                pendingSeekTargetMs = 600_000L,
+            ).positionMs,
+        )
+    }
 }

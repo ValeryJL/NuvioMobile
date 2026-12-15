@@ -4,9 +4,12 @@ import co.touchlab.kermit.Logger
 import com.nuvio.app.features.tracking.TrackingProgressProvider
 import com.nuvio.app.features.tracking.TrackingProgressSnapshot
 import com.nuvio.app.features.tracking.TrackingProviderId
+import com.nuvio.app.features.watched.WatchedItem
+import com.nuvio.app.features.watching.sync.TraktWatchedSyncAdapter
 import com.nuvio.app.features.watchprogress.WatchProgressEntry
 import com.nuvio.app.features.watchprogress.WatchProgressSourceTraktPlayback
 import com.nuvio.app.features.watchprogress.buildPlaybackVideoId
+import com.nuvio.app.features.watchprogress.resolvedProgressKey
 import com.nuvio.app.features.watchprogress.shouldUseAsCompletedSeedForContinueWatching
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -144,8 +147,99 @@ object TraktTrackingProgressProvider : TrackingProgressProvider {
 
     override fun isHiddenFromProgress(contentId: String): Boolean =
         TraktProgressRepository.isShowHiddenFromProgress(contentId)
+
+    override fun bindPendingOfflineCompletionLookup(lookup: (WatchProgressEntry) -> Boolean) {
+        TraktProgressRepository.setPendingOfflineCompletionLookup(lookup)
+    }
+
+    override fun isEntryConfirmedWatchedRemotely(entry: WatchProgressEntry): Boolean =
+        TraktProgressRepository.isEntryConfirmedWatchedRemotely(entry)
+
+    override suspend fun syncPendingOfflineCompletions(
+        profileId: Int,
+        entries: List<WatchProgressEntry>,
+    ): Set<String> {
+        if (entries.isEmpty()) return emptySet()
+        val headers = TraktAuthRepository.authorizedHeaders() ?: return emptySet()
+        val nowMs = TraktPlatformClock.nowEpochMs()
+        val alreadyConfirmed = mutableListOf<WatchProgressEntry>()
+        val toPush = mutableListOf<WatchProgressEntry>()
+        for (entry in entries) {
+            val normalized = entry.normalizedCompletion()
+            if (!normalized.isEffectivelyCompleted) continue
+            if (isEntryConfirmedWatchedRemotely(normalized)) {
+                alreadyConfirmed += normalized
+            } else if (isTraktCompatibleId(normalized.parentMetaId)) {
+                val ageMs = nowMs - normalized.lastUpdatedEpochMs
+                if (ageMs !in 0L until TRAKT_OFFLINE_COMPLETION_FLUSH_GRACE_MS) {
+                    toPush += normalized
+                }
+            }
+        }
+
+        val pushedKeys = linkedSetOf<String>()
+        if (toPush.isNotEmpty()) {
+            val watchedItems = toPush.map { entry ->
+                WatchedItem(
+                    id = entry.parentMetaId,
+                    type = entry.parentMetaType,
+                    name = entry.title,
+                    poster = entry.poster,
+                    season = entry.seasonNumber,
+                    episode = entry.episodeNumber,
+                    videoId = entry.videoId,
+                    markedAtEpochMs = entry.lastUpdatedEpochMs,
+                )
+            }
+            val pushSucceeded = TraktWatchedSyncAdapter.pushWithResult(
+                profileId = profileId,
+                items = watchedItems,
+            )
+            if (pushSucceeded) {
+                TraktProgressRepository.deleteStalePlaybackEntriesForCompleted(
+                    headers = headers,
+                    entries = toPush,
+                )
+                TraktWatchedShowSnapshotRepository.clear()
+                toPush.forEach { entry ->
+                    pushedKeys += entry.resolvedProgressKey()
+                }
+            }
+        }
+
+        if (alreadyConfirmed.isNotEmpty()) {
+            val remotePlayback = TraktProgressRepository.uiState.value.entries
+                .asSequence()
+                .filter { it.source == WatchProgressSourceTraktPlayback }
+                .map(WatchProgressEntry::normalizedCompletion)
+                .filter { !it.isEffectivelyCompleted }
+                .toList()
+            val matchingStale = if (remotePlayback.isEmpty()) {
+                emptyList()
+            } else {
+                alreadyConfirmed.filter { confirmed ->
+                    remotePlayback.any { playback ->
+                        playback.videoId == confirmed.videoId || (
+                            playback.parentMetaId == confirmed.parentMetaId &&
+                                playback.seasonNumber == confirmed.seasonNumber &&
+                                playback.episodeNumber == confirmed.episodeNumber
+                            )
+                    }
+                }
+            }
+            if (matchingStale.isNotEmpty()) {
+                TraktProgressRepository.deleteStalePlaybackEntriesForCompleted(
+                    headers = headers,
+                    entries = matchingStale,
+                )
+            }
+        }
+
+        return pushedKeys
+    }
 }
 
 private const val MILLIS_PER_DAY = 24L * 60L * 60L * 1_000L
 private const val OPTIMISTIC_NEXT_UP_SEED_WINDOW_MS = 3L * 60L * 1_000L
+private const val TRAKT_OFFLINE_COMPLETION_FLUSH_GRACE_MS = 15_000L
 private const val TRAKT_PLAYBACK_NEXT_UP_SEED_PERCENT_THRESHOLD = 90f
