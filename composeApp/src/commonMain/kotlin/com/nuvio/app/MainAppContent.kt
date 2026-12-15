@@ -49,6 +49,10 @@ import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.ui.LocalNavAnimatedContentScope
 import androidx.navigation3.ui.NavDisplay
+import com.nuvio.app.features.simkl.SimklSyncRepository
+import com.nuvio.app.features.simkl.SimklMutationRepository
+import com.nuvio.app.features.simkl.activeRewatchSessionId
+import com.nuvio.app.features.simkl.mediaReference
 import com.nuvio.app.core.ui.LocalPosterClickAnchor
 import com.nuvio.app.core.ui.LocalVerticalBarPadding
 import com.nuvio.app.core.ui.PosterCardStyleRepository
@@ -109,11 +113,13 @@ import com.nuvio.app.features.details.MetaScreenSettingsRepository
 import com.nuvio.app.features.downloads.DownloadItem
 import com.nuvio.app.features.downloads.DownloadSubtitles
 import com.nuvio.app.features.downloads.DownloadsRepository
+import com.nuvio.app.features.home.ContinueWatchingRewatchMarks
 import com.nuvio.app.features.home.HomeCatalogSection
 import com.nuvio.app.features.home.HomeCatalogSettingsRepository
 import com.nuvio.app.features.home.HomeRepository
 import com.nuvio.app.features.home.buildAddonCatalogRefreshSignature
 import com.nuvio.app.features.home.buildHomeCatalogDefinitions
+import com.nuvio.app.features.home.isRewatchRunCard
 import com.nuvio.app.features.home.opensDetails
 import com.nuvio.app.features.home.components.shouldBlurContinueWatchingArtwork
 import com.nuvio.app.features.library.LibraryItem
@@ -172,6 +178,7 @@ import com.nuvio.app.features.streams.PlaybackAvailability
 import com.nuvio.app.features.streams.rememberPlaybackAvailability
 import com.nuvio.app.features.streams.StreamLaunchStore
 import com.nuvio.app.features.streams.StreamsRepository
+import com.nuvio.app.features.tracking.RewatchPromptHost
 import com.nuvio.app.features.tracking.TrackingLibraryTab
 import com.nuvio.app.features.tracking.TrackingMembershipApplyResult
 import com.nuvio.app.features.tracking.TrackingProviderId
@@ -183,8 +190,9 @@ import com.nuvio.app.features.watched.WatchedRepository
 import com.nuvio.app.features.watching.application.WatchingActions
 import com.nuvio.app.features.watching.application.WatchingState
 import com.nuvio.app.features.watching.application.canMarkWatched
+import com.nuvio.app.features.tracking.TrackingRefreshIntent
 import com.nuvio.app.features.trakt.TraktNuvioMirrorSync
-import com.nuvio.app.features.trakt.TraktProgressRepository
+import com.nuvio.app.features.trakt.TraktSyncRepository
 import com.nuvio.app.features.watchprogress.ContinueWatchingItem
 import com.nuvio.app.features.watchprogress.ContinueWatchingPreferencesRepository
 import com.nuvio.app.features.watchprogress.ResumePromptRepository
@@ -252,6 +260,7 @@ internal fun MainAppContent(
             )
         }
         val appUpdaterController = rememberAppUpdaterController()
+        RewatchPromptHost()
         if (ownsAppRuntime) {
             remember {
                 EpisodeReleaseNotificationsRepository.ensureLoaded()
@@ -615,7 +624,7 @@ internal fun MainAppContent(
                 val profileId = activeProfileIndex
                     ?: ProfileRepository.activeProfileId
                 val authenticatedState = authState as? AuthState.Authenticated
-                TraktProgressRepository.refreshIfActivityChangedAsync(minIntervalMs = 0L)
+                TraktSyncRepository.refreshAsync(TrackingRefreshIntent.USER_INITIATED)
                 if (authenticatedState != null && !authenticatedState.isAnonymous) {
                     SyncManager.requestForegroundPull(profileId = profileId, force = true)
                     watchSourceReconnectPending = false
@@ -691,7 +700,7 @@ internal fun MainAppContent(
                         DeviceSessionRegistration.registerIfAuthenticated()
                         MemberAccessRepository.refreshIfStale()
                         DownloadsRepository.requestActiveReconciliation()
-                        TraktProgressRepository.refreshIfActivityChangedAsync()
+                        TraktSyncRepository.refreshAsync(TrackingRefreshIntent.AUTOMATIC)
                         if (syncProfileId != null) {
                             SyncManager.startPeriodicNuvioSyncPull(syncProfileId)
                             SyncManager.requestForegroundPull(syncProfileId)
@@ -712,6 +721,7 @@ internal fun MainAppContent(
     }
     var resumePromptItem by remember { mutableStateOf<ContinueWatchingItem?>(null) }
     var lastExternalPlayerLaunch by remember { mutableStateOf<PlayerLaunch?>(null) }
+    var lastExternalContentEndSeconds by remember { mutableStateOf<Double?>(null) }
     val activePlaybackProfileId = activeProfileIndex ?: ProfileRepository.activeProfileId
     val launchExternalPlayer = rememberExternalPlayerLauncher { result ->
         val externalLaunch = lastExternalPlayerLaunch
@@ -723,7 +733,14 @@ internal fun MainAppContent(
         if (result != null) {
             val fallbackSession = externalLaunch?.externalPlaybackSession()
             coroutineScope.launch {
-                recordExternalPlaybackProgress(result, fallbackSession)
+                recordExternalPlaybackProgress(
+                    result = result,
+                    fallbackSession = fallbackSession,
+                    startPositionMs = result.startPositionMs.takeIf { it > 0L }
+                        ?: lastExternalPlayerLaunch?.initialPositionMs
+                        ?: 0L,
+                    contentEndSeconds = result.contentEndSeconds ?: lastExternalContentEndSeconds,
+                )
                 result.callbackId?.let(infusePlaybackCallbacks::consume)
             }
         }
@@ -871,6 +888,7 @@ internal fun MainAppContent(
                 onOverlayMessage = { message -> StreamsRepository.setOverlayVisible(true, message) },
             )
             StreamsRepository.setOverlayVisible(false)
+            lastExternalContentEndSeconds = enrichedRequest.contentEndSeconds
             return when (
                 val intentResult = ExternalPlayerPlatform.buildIntent(
                     request = enrichedRequest,
@@ -1315,13 +1333,7 @@ internal fun MainAppContent(
                 !item.isCloudLibraryContinueWatchingItem() &&
                 continueWatchingPreferencesUiState.clickAction.opensDetails(item)
             ) {
-                navController.navigate(
-                    DetailRoute(
-                        type = item.parentMetaType,
-                        id = item.parentMetaId,
-                        title = item.title,
-                    ),
-                )
+                navController.navigate(item.toContinueWatchingDetailRoute())
             } else {
                 openContinueWatching(item, false, false)
             }
@@ -1337,7 +1349,44 @@ internal fun MainAppContent(
 
         val onContinueWatchingRemove: (ContinueWatchingItem) -> Unit = { item ->
             continueWatchingDisintegrationRequests.arm(continueWatchingItemKey(item))
-            if (item.isNextUp) {
+            // A card of a run the account is in is dropped by closing the session: that takes it out
+            // of the row on every device and keeps the watch history, which a local key cannot do.
+            // Only the run's own card ends the run on the account. The row places cards with the
+            // optimistic runs too, so the card is matched against the same list.
+            val accountRuns = SimklSyncRepository.state.value.snapshot.rewatchRuns
+            val run = if (
+                item.isNextUp &&
+                isRewatchRunCard(
+                    runs = ContinueWatchingRewatchMarks.rowRuns(accountRuns),
+                    contentId = item.parentMetaId,
+                    seedSeason = item.nextUpSeedSeasonNumber,
+                    seedEpisode = item.nextUpSeedEpisodeNumber,
+                )
+            ) {
+                accountRuns.firstOrNull { run -> run.matches(item.parentMetaId) }
+            } else {
+                null
+            }
+            if (run != null) {
+                val closeProfileId = ProfileRepository.activeProfileId
+                coroutineScope.launch {
+                    val snapshot = SimklSyncRepository.state.value.snapshot
+                    val media = snapshot.mediaReference(
+                        contentId = run.contentId,
+                        contentType = "series",
+                    )
+                    if (!SimklMutationRepository.closeRunningRewatchSession(media)) return@launch
+                    // A close is not a dismissal: a later run of the same title must be able to show up
+                    // again. So every dismissal saved under any id form of the run goes, the card's
+                    // own one included, and only for the profile that asked for the close.
+                    if (ProfileRepository.activeProfileId != closeProfileId) return@launch
+                    (run.matchKeys + item.parentMetaId)
+                        .map(String::trim)
+                        .filter(String::isNotEmpty)
+                        .distinct()
+                        .forEach(ContinueWatchingPreferencesRepository::removeDismissedNextUpKeysForContent)
+                }
+            } else if (item.isNextUp) {
                 ContinueWatchingPreferencesRepository.addDismissedNextUpKey(
                     nextUpDismissKey(
                         item.parentMetaId,
@@ -1352,6 +1401,7 @@ internal fun MainAppContent(
 
         val onContinueWatchingMarkWatched: (ContinueWatchingItem) -> Unit = { item ->
             continueWatchingDisintegrationRequests.arm(continueWatchingItemKey(item))
+            ContinueWatchingRewatchMarks.recordMark(item)
             WatchingActions.markContinueWatchingWatched(item)
         }
 
@@ -1657,7 +1707,10 @@ internal fun MainAppContent(
                         externalPlayerId = playerSettingsUiState.externalPlayerId,
                         externalPlayerNotConfiguredText = externalPlayerNotConfiguredText,
                         externalPlayerFailedText = externalPlayerFailedText,
-                        onExternalPlayerLaunch = { launch -> lastExternalPlayerLaunch = launch },
+                        onExternalPlayerLaunch = { launch, contentEndSeconds ->
+                            lastExternalPlayerLaunch = launch
+                            lastExternalContentEndSeconds = contentEndSeconds
+                        },
                         launchExternalPlayer = launchExternalPlayer,
                         openExternalStreamUrl = ::openExternalStreamUrl,
                         onOpenPartyMedia = ::openPartyMedia,
@@ -2010,13 +2063,7 @@ internal fun MainAppContent(
                                             icon = Icons.Default.Info,
                                             label = stringResource(Res.string.cw_action_go_to_details),
                                             onSelected = {
-                                                navController.navigate(
-                                                    DetailRoute(
-                                                        type = item.parentMetaType,
-                                                        id = item.parentMetaId,
-                                                        title = item.title,
-                                                    ),
-                                                )
+                                                navController.navigate(item.toContinueWatchingDetailRoute())
                                             },
                                         ),
                                     )
@@ -2075,13 +2122,7 @@ internal fun MainAppContent(
                 onDismiss = { selectedContinueWatchingForActions = null },
                 onOpenDetails = {
                     selectedContinueWatchingForActions?.let { item ->
-                        navController.navigate(
-                            DetailRoute(
-                                type = item.parentMetaType,
-                                id = item.parentMetaId,
-                                title = item.title,
-                            ),
-                        )
+                        navController.navigate(item.toContinueWatchingDetailRoute())
                     }
                 },
                 onStartFromBeginning = selectedContinueWatchingForActions
@@ -2225,3 +2266,11 @@ private fun AppRoute?.drawsUnderVerticalBar(selectedTab: AppScreenTab): Boolean 
         is TabsRoute -> selectedTab == AppScreenTab.Home || selectedTab == AppScreenTab.Library
         else -> false
     }
+
+internal fun ContinueWatchingItem.toContinueWatchingDetailRoute(): DetailRoute =
+    DetailRoute(
+        type = parentMetaType,
+        id = parentMetaId,
+        title = title,
+        episodeFocus = if (isNextUp) DetailEpisodeFocus(videoId, seasonNumber, episodeNumber) else null,
+    )

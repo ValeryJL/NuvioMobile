@@ -97,6 +97,46 @@ class DownloadsModelsTest {
     }
 
     @Test
+    fun `legacy flat torrent json migrates cleanly through resolvedTorrentSource`() {
+        val decoded = json.decodeFromString<DownloadItem>(
+            """
+            {
+              "id": "dl_legacy_torrent",
+              "contentType": "series",
+              "parentMetaId": "tt9999",
+              "parentMetaType": "series",
+              "videoId": "tt9999:1:4",
+              "title": "Show",
+              "seasonNumber": 1,
+              "episodeNumber": 4,
+              "streamTitle": "Season Pack S01",
+              "providerName": "TorrentAddon",
+              "sourceUrl": "torrent://$hexHash?index=4",
+              "torrentInfoHash": "$hexHash",
+              "torrentFileIdx": 4,
+              "torrentFilename": "Show.S01E04.mkv",
+              "torrentTrackers": ["udp://tracker.example:6969/announce"],
+              "fileName": "Show S01E04_dl_legacy_torrent.mkv",
+              "status": "Paused",
+              "createdAtEpochMs": 10,
+              "updatedAtEpochMs": 10
+            }
+            """.trimIndent(),
+        )
+
+        assertTrue(decoded.isTorrentDownload)
+        assertEquals(
+            DownloadTorrentSource(
+                infoHash = hexHash,
+                fileIdx = 4,
+                filename = "Show.S01E04.mkv",
+                trackers = listOf("udp://tracker.example:6969/announce"),
+            ),
+            decoded.resolvedTorrentSource,
+        )
+    }
+
+    @Test
     fun `isSupportedDownloadUrl accepts http video urls and rejects streaming manifests or magnets`() {
         assertTrue("https://cdn.example.com/video.mkv?token=1".isSupportedDownloadUrl())
         assertTrue("http://cdn.example.com/stream".isSupportedDownloadUrl())

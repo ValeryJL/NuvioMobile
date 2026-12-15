@@ -24,7 +24,7 @@ internal actual object DownloadsPlatformDownloader {
 
     fun initialize(context: Context) {
         DownloadPowerPlatform.initialize(context)
-        scheduler(context)
+        scheduler(context).scheduleLegacyEngineCleanupIfIdle()
     }
 
     @Synchronized

@@ -7,6 +7,7 @@ import kotlinx.coroutines.runBlocking
 import nuvio.composeapp.generated.resources.Res
 import nuvio.composeapp.generated.resources.downloads_enqueue_insufficient_storage
 import nuvio.composeapp.generated.resources.downloads_enqueue_missing_url
+import nuvio.composeapp.generated.resources.downloads_enqueue_p2p_disabled
 import nuvio.composeapp.generated.resources.downloads_enqueue_queued
 import nuvio.composeapp.generated.resources.downloads_enqueue_replaced
 import nuvio.composeapp.generated.resources.downloads_enqueue_started
@@ -44,6 +45,7 @@ data class DownloadItem(
     val sourceUrl: String,
     val sourceHeaders: Map<String, String> = emptyMap(),
     val sourceResponseHeaders: Map<String, String> = emptyMap(),
+    val torrentSource: DownloadTorrentSource? = null,
     val subtitleRequests: List<SubtitleAddonRequest> = emptyList(),
     val sourceSubtitles: List<StreamSubtitle> = emptyList(),
     val torrentInfoHash: String? = null,
@@ -60,11 +62,21 @@ data class DownloadItem(
     val createdAtEpochMs: Long,
     val updatedAtEpochMs: Long,
 ) {
+    val resolvedTorrentSource: DownloadTorrentSource?
+        get() = torrentSource ?: torrentInfoHash?.takeIf { it.isNotBlank() }?.let { hash ->
+            DownloadTorrentSource(
+                infoHash = hash,
+                fileIdx = torrentFileIdx,
+                filename = torrentFilename,
+                trackers = torrentTrackers,
+            )
+        }
+
     val isEpisode: Boolean
         get() = seasonNumber != null && episodeNumber != null
 
     val isTorrentDownload: Boolean
-        get() = !torrentInfoHash.isNullOrBlank()
+        get() = resolvedTorrentSource != null
 
     val isPlayable: Boolean
         get() = status == DownloadStatus.Completed && !localFileUri.isNullOrBlank()
@@ -98,13 +110,22 @@ data class DownloadsUiState(
         get() = items.filter { it.status == DownloadStatus.Completed }
 }
 
+@Serializable
+data class DownloadTorrentSource(
+    val infoHash: String,
+    val fileIdx: Int? = null,
+    val filename: String? = null,
+    val trackers: List<String> = emptyList(),
+)
+
 enum class DownloadEnqueueResult {
     Started,
     Queued,
     Replaced,
     MissingUrl,
     UnsupportedFormat,
-    InsufficientStorage;
+    InsufficientStorage,
+    P2pDisabled;
 
     fun toastMessage(): String = runBlocking {
         when (this@DownloadEnqueueResult) {
@@ -114,6 +135,7 @@ enum class DownloadEnqueueResult {
             MissingUrl -> getString(Res.string.downloads_enqueue_missing_url)
             UnsupportedFormat -> getString(Res.string.downloads_enqueue_unsupported_format)
             InsufficientStorage -> getString(Res.string.downloads_enqueue_insufficient_storage)
+            P2pDisabled -> getString(Res.string.downloads_enqueue_p2p_disabled)
         }
     }
 }

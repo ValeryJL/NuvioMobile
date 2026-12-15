@@ -1,6 +1,7 @@
 package com.nuvio.app.features.downloads
 
 import com.nuvio.app.core.build.AppFeaturePolicy
+import com.nuvio.app.features.p2p.P2pSettingsRepository
 import com.nuvio.app.features.p2p.normalizeP2pInfoHashOrNull
 import com.nuvio.app.features.player.SubtitleRequestExtras
 import com.nuvio.app.features.player.addonSubtitleRequests
@@ -146,6 +147,16 @@ object DownloadsRepository {
         stream: StreamItem,
     ): DownloadEnqueueResult {
         ensureLoaded()
+
+        if (stream.playableDirectUrl.isNullOrBlank() && stream.p2pInfoHash != null) {
+            if (!AppFeaturePolicy.p2pEnabled) {
+                return DownloadEnqueueResult.UnsupportedFormat
+            }
+            P2pSettingsRepository.ensureLoaded()
+            if (!P2pSettingsRepository.uiState.value.p2pEnabled) {
+                return DownloadEnqueueResult.P2pDisabled
+            }
+        }
 
         val now = DownloadsClock.nowEpochMs()
         val request = StreamBatchDownloadRequest(
@@ -333,11 +344,12 @@ object DownloadsRepository {
         val item = _uiState.value.items.firstOrNull { it.id == downloadId } ?: return
         if (item.status != DownloadStatus.Queued) return
 
-        val sameHashActive = !item.torrentInfoHash.isNullOrBlank() &&
+        val targetHash = item.resolvedTorrentSource?.infoHash
+        val sameHashActive = !targetHash.isNullOrBlank() &&
             _uiState.value.items.any {
                 it.status == DownloadStatus.Downloading &&
                     it.id != item.id &&
-                    it.torrentInfoHash == item.torrentInfoHash
+                    it.resolvedTorrentSource?.infoHash == targetHash
             }
         if (sameHashActive) {
             // Shared-hash torrent transfers are serialized; move this episode to the head of the queue.
@@ -526,8 +538,8 @@ object DownloadsRepository {
     private fun canStartImmediately(candidate: DownloadItem, items: List<DownloadItem>): Boolean {
         val active = items.filter { it.status == DownloadStatus.Downloading && it.id != candidate.id }
         if (active.size >= MAX_CONCURRENT_DOWNLOADS) return false
-        val hash = candidate.torrentInfoHash
-        if (!hash.isNullOrBlank() && active.any { it.torrentInfoHash == hash }) return false
+        val hash = candidate.resolvedTorrentSource?.infoHash
+        if (!hash.isNullOrBlank() && active.any { it.resolvedTorrentSource?.infoHash == hash }) return false
         return true
     }
 
@@ -1004,6 +1016,14 @@ internal fun buildDownloadItemFromStream(
             sourceUrl = sourceUrl,
             sourceHeaders = sanitizeRequestHeaders(stream.behaviorHints.proxyHeaders?.request),
             sourceResponseHeaders = sanitizeResponseHeaders(stream.behaviorHints.proxyHeaders?.response),
+            torrentSource = torrentInfoHash?.let { hash ->
+                DownloadTorrentSource(
+                    infoHash = hash,
+                    fileIdx = torrentFileIdx,
+                    filename = torrentFilename,
+                    trackers = torrentTrackers,
+                )
+            },
             subtitleRequests = addonSubtitleRequests(
                 type = contentType,
                 videoId = videoId,
@@ -1037,7 +1057,7 @@ private fun buildFileName(
     fallbackTitle: String,
     preferredFilename: String?,
     sourceUrl: String,
-    sourceFileName: String?,
+    sourceFileName: String? = null,
     downloadId: String,
 ): String {
     val baseTitle = if (seasonNumber != null && episodeNumber != null) {

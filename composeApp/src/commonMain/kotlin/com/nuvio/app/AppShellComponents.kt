@@ -128,7 +128,7 @@ internal fun AppTabHost(
                         continueWatchingDisintegrationRequest = state.continueWatchingDisintegrationRequest,
                         onFolderClick = actions.onFolderClick,
                         onHistoryClick = actions.onWatchHistoryClick,
-                        onFirstCatalogRendered = actions.onInitialHomeContentRendered,
+                        onInitialContentRendered = actions.onInitialHomeContentRendered,
                     )
                 }
             }

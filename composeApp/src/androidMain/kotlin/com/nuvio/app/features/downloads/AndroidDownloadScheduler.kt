@@ -23,6 +23,7 @@ import java.io.File
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -43,11 +44,12 @@ import org.jetbrains.compose.resources.getString
 
 internal class AndroidDownloadScheduler(
     val context: Context,
-    private val torrentProvider: TorrentSessionProvider = NuvioEngineTorrentSessionProvider(context.applicationContext),
+    private val torrentStreamClient: TorrentDownloadStreamClient = DefaultTorrentDownloadStreamClient,
     internal var preferForegroundService: Boolean = AppFeaturePolicy.downloadForegroundServiceEnabled,
 ) {
     val store = AndroidDownloadStore(File(context.filesDir, "download-transfers"))
     val directory = File(context.filesDir, "downloads")
+    private val legacyCleanupStarted = AtomicBoolean(false)
     internal var wifiOnlyEnabled: () -> Boolean = {
         DownloadsSettingsRepository.ensureLoaded()
         DownloadsSettingsRepository.wifiOnly.value
@@ -156,6 +158,7 @@ internal class AndroidDownloadScheduler(
     internal fun jobScheduler(): JobScheduler = namespacedJobScheduler
 
     fun restore(item: DownloadItem): DownloadItem {
+        scheduleLegacyEngineCleanupIfIdle()
         var transfer = store.get(item.fileName)?.takeIf { it.item.id == item.id }
             ?: return if (item.status == DownloadStatus.Downloading) {
                 item.copy(
@@ -276,7 +279,6 @@ internal class AndroidDownloadScheduler(
 
     fun remove(fileName: String) {
         val transfer = store.get(fileName)
-        val torrentInfoHash = transfer?.item?.torrentInfoHash
         store.remove(fileName)
         transfer?.let {
             activeJobs.remove(it.generation)?.cancel()
@@ -290,10 +292,6 @@ internal class AndroidDownloadScheduler(
                 if (store.get(fileName) == null) {
                     File(directory, "$fileName.part").delete()
                     DownloadSubtitleStorage(File(directory, fileName).toURI().toString()).remove()
-                    if (!torrentInfoHash.isNullOrBlank() &&
-                        store.transfers.value.values.none { it.item.torrentInfoHash == torrentInfoHash }) {
-                        torrentProvider.cleanupTorrentArtifacts(torrentInfoHash)
-                    }
                 }
             }
         }
@@ -390,12 +388,15 @@ internal class AndroidDownloadScheduler(
                     }?.let(onProgress)
                 }
             }
+            val torrentSource = transfer.item.resolvedTorrentSource
             val partial = when {
                 destination.isFile -> destination
-                isTorrent -> transferTorrentDownload(
+                torrentSource != null -> transferTorrentDownload(
+                    context = context,
                     item = transfer.item,
+                    source = torrentSource,
                     directory = directory,
-                    sessionProvider = torrentProvider,
+                    streamClient = torrentStreamClient,
                     client = client,
                     onHeaders = onHeadersCallback,
                     onProgress = onProgressCallback,
@@ -424,7 +425,6 @@ internal class AndroidDownloadScheduler(
                     pauseReason = null,
                 ))
             }
-            cleanupTorrentArtifactsIfUnused(transfer.item.torrentInfoHash)
             false
         } catch (wifiRequired: WifiOnlyRequiredException) {
             if (isActive(transfer)) {
@@ -497,16 +497,32 @@ internal class AndroidDownloadScheduler(
         } else it
     }
 
-    private suspend fun cleanupTorrentArtifactsIfUnused(infoHash: String?) {
-        if (infoHash.isNullOrBlank()) return
-        val stillNeeded = store.transfers.value.values.any {
-            it.item.torrentInfoHash == infoHash && it.item.status != DownloadStatus.Completed
+    internal fun scheduleLegacyEngineCleanupIfIdle() {
+        if (!legacyCleanupStarted.compareAndSet(false, true)) return
+        cleanupScope.launch {
+            cleanupLegacyEngineDirectoriesIfIdle()
         }
-        if (!stillNeeded) {
-            withContext(NonCancellable) {
-                torrentProvider.cleanupTorrentArtifacts(infoHash)
+    }
+
+    internal fun cleanupLegacyEngineDirectoriesIfIdle(): Boolean {
+        val hasActive = store.transfers.value.values.any {
+            it.item.isTorrentDownload && it.item.status == DownloadStatus.Downloading
+        }
+        if (hasActive) return false
+        val candidates = listOf(
+            File(context.noBackupFilesDir, LEGACY_DOWNLOAD_ENGINE_DIR),
+            File(context.cacheDir, LEGACY_DOWNLOAD_ENGINE_DIR),
+            File(context.filesDir, LEGACY_DOWNLOAD_ENGINE_DIR),
+        )
+        var deleted = false
+        candidates.forEach { dir ->
+            if (dir.exists()) {
+                runCatching {
+                    if (dir.deleteRecursively()) deleted = true
+                }
             }
         }
+        return deleted
     }
 
     private fun lock(fileName: String): Mutex = locks.getOrPut(fileName) { Mutex() }
@@ -517,6 +533,7 @@ internal class AndroidDownloadScheduler(
         const val GENERATION = "download_generation"
         const val JOB_NAMESPACE = "nuvio-downloads"
         const val SYSTEM_BACKOFF_STALL_GRACE_MS = 25_000L
+        private const val LEGACY_DOWNLOAD_ENGINE_DIR = "nuvio-downloads-engine"
     }
 }
 

@@ -7,7 +7,7 @@ import com.nuvio.app.features.home.HomeNextUpCandidateMetadataOutcome
 import com.nuvio.app.features.home.classifyHomeNextUpCandidateMetadata
 import com.nuvio.app.features.home.isHomeNextUpSeedSourceLoaded
 import com.nuvio.app.features.player.PlayerPlaybackSnapshot
-import com.nuvio.app.features.trakt.TraktProgressRepository
+import com.nuvio.app.features.trakt.TraktSyncRepository
 import com.nuvio.app.features.trakt.TraktTrackingProgressProvider
 import com.nuvio.app.features.watched.WatchedItem
 import com.nuvio.app.features.watching.domain.WatchingContentRef
@@ -24,7 +24,8 @@ class OfflineNextUpMetaFallbackTest {
     @AfterTest
     fun tearDown() {
         WatchProgressRepository.clearLocalState()
-        TraktProgressRepository.clearLocalState()
+        TraktSyncRepository.clearLocalState()
+        TraktTrackingProgressProvider.clearLocalState()
     }
 
     @Test
@@ -201,9 +202,9 @@ class OfflineNextUpMetaFallbackTest {
             episodeNumber = 1,
         )
 
-        TraktProgressRepository.seedOfflineOptimisticProgress(seed)
+        TraktTrackingProgressProvider.seedOfflineOptimisticProgress(seed)
 
-        assertTrue(TraktProgressRepository.hasOptimisticProgressFor(seed))
+        assertTrue(TraktTrackingProgressProvider.hasOptimisticProgressFor(seed))
         assertTrue(
             TraktTrackingProgressProvider.shouldUseAsNextUpSeed(
                 entry = seed,

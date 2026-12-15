@@ -1,10 +1,12 @@
 package com.nuvio.app.features.downloads
 
 import android.net.ConnectivityManager
+import com.nuvio.app.features.p2p.P2pDownloadStream
+import com.nuvio.app.features.p2p.P2pDownloadStreamStats
+import com.nuvio.app.features.p2p.P2pStreamRequest
 import com.nuvio.app.features.streams.StreamSubtitle
 import java.io.File
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -13,8 +15,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -57,8 +57,8 @@ class AndroidTorrentDownloadTest {
                 subtitlePath = "/subs/en.srt",
                 subtitleBody = validSrt,
             )
-            val provider = FakeTorrentSessionProvider(server, filesByIndex = mapOf(2 to episodePayload))
-            val scheduler = AndroidDownloadScheduler(context, provider).apply {
+            val client = FakeTorrentDownloadStreamClient(server, filesByIndex = mapOf(2 to episodePayload))
+            val scheduler = AndroidDownloadScheduler(context, client).apply {
                 unmeteredNetworkAvailable = { true }
             }
             val item = torrentDownloadItem(
@@ -78,9 +78,9 @@ class AndroidTorrentDownloadTest {
                 assertNotNull(completed.localFileUri)
                 assertEquals("episode-02-binary-payload-content", File(scheduler.directory, item.fileName).readText())
                 assertFalse(File(scheduler.directory, "${item.fileName}.part").exists())
-                assertEquals(1, provider.openCount.get())
-                assertEquals(1, provider.closeCount.get())
-                assertEquals(listOf<Int?>(2), provider.openedFileIndices)
+                assertEquals(1, client.openCount.get())
+                assertEquals(1, client.closeCount.get())
+                assertEquals(listOf<Int?>(2), client.openedFileIndices)
 
                 val savedSubtitles = DownloadSubtitles.localSubtitles(completed.localFileUri!!)
                 assertEquals(1, savedSubtitles.size)
@@ -105,8 +105,8 @@ class AndroidTorrentDownloadTest {
                 throttlePeriodMs = 5_000L,
                 onRequest = { synchronized(recordedRequests) { recordedRequests += it } },
             )
-            val provider = FakeTorrentSessionProvider(server, filesByIndex = mapOf(0 to fullPayload))
-            val scheduler = AndroidDownloadScheduler(context, provider).apply {
+            val client = FakeTorrentDownloadStreamClient(server, filesByIndex = mapOf(0 to fullPayload))
+            val scheduler = AndroidDownloadScheduler(context, client).apply {
                 unmeteredNetworkAvailable = { true }
             }
             val item = torrentDownloadItem(
@@ -129,7 +129,7 @@ class AndroidTorrentDownloadTest {
                 val partialSizeAfterPause = partFile.length()
                 assertTrue(partialSizeAfterPause in 1L until fullPayload.size.toLong())
                 assertEquals(DownloadStatus.Paused, scheduler.restore(item).status)
-                assertEquals(1, provider.closeCount.get())
+                assertEquals(1, client.closeCount.get())
 
                 // Resume with normal speed on a new session (new ETag); must send Range and no If-Range.
                 server.dispatcher = torrentRangeDispatcher(
@@ -149,8 +149,8 @@ class AndroidTorrentDownloadTest {
                 val resumedRequest = synchronized(recordedRequests) { recordedRequests.last() }
                 assertEquals("bytes=$partialSizeAfterPause-", resumedRequest.getHeader("Range"))
                 assertNull(resumedRequest.getHeader("If-Range"))
-                assertEquals(2, provider.openCount.get())
-                assertEquals(2, provider.closeCount.get())
+                assertEquals(2, client.openCount.get())
+                assertEquals(2, client.closeCount.get())
             } finally {
                 scheduler.remove(item.fileName)
                 File(scheduler.directory, item.fileName).delete()
@@ -159,12 +159,17 @@ class AndroidTorrentDownloadTest {
     }
 
     @Test
-    fun removeCleansPartialSubtitlesAndDefersTorrentArtifactsUntilLastSiblingRemoved(): Unit = runBlocking {
+    fun removeCleansPartialAndLegacyCleanupRemovesIdleEngineDirectories(): Unit = runBlocking {
         val context = RuntimeEnvironment.getApplication()
         val sharedHash = "fedcba9876543210fedcba9876543210fedcba98"
-        val provider = FakeTorrentSessionProvider(MockWebServer(), filesByIndex = emptyMap())
-        val scheduler = AndroidDownloadScheduler(context, provider)
+        val client = FakeTorrentDownloadStreamClient(MockWebServer(), filesByIndex = emptyMap())
+        val scheduler = AndroidDownloadScheduler(context, client)
         scheduler.directory.mkdirs()
+
+        val legacyNoBackup = File(context.noBackupFilesDir, "nuvio-downloads-engine").apply { mkdirs() }
+        val legacyCache = File(context.cacheDir, "nuvio-downloads-engine").apply { mkdirs() }
+        val legacyFiles = File(context.filesDir, "nuvio-downloads-engine").apply { mkdirs() }
+        File(legacyCache, "stale.bin").writeText("old")
 
         val ep1 = torrentDownloadItem(
             id = "ep1-${UUID.randomUUID()}",
@@ -172,28 +177,20 @@ class AndroidTorrentDownloadTest {
             fileIdx = 1,
             fileName = "ep1-${UUID.randomUUID()}.mkv",
         )
-        val ep2 = torrentDownloadItem(
-            id = "ep2-${UUID.randomUUID()}",
-            infoHash = sharedHash,
-            fileIdx = 2,
-            fileName = "ep2-${UUID.randomUUID()}.mkv",
-        )
-        scheduler.store.begin(ep1)
-        scheduler.store.begin(ep2)
         val part1 = File(scheduler.directory, "${ep1.fileName}.part").apply { writeText("p1") }
-        val part2 = File(scheduler.directory, "${ep2.fileName}.part").apply { writeText("p2") }
+
+        scheduler.store.begin(ep1)
+        assertFalse(scheduler.cleanupLegacyEngineDirectoriesIfIdle())
+        assertTrue(legacyCache.exists())
 
         scheduler.remove(ep1.fileName)
         withTimeout(5_000) {
             while (part1.exists()) delay(20)
         }
-        assertTrue(provider.cleanedUpHashes.isEmpty())
-
-        scheduler.remove(ep2.fileName)
-        withTimeout(5_000) {
-            while (part2.exists() || provider.cleanedUpHashes.isEmpty()) delay(20)
-        }
-        assertEquals(listOf(sharedHash), provider.cleanedUpHashes)
+        assertTrue(scheduler.cleanupLegacyEngineDirectoriesIfIdle())
+        assertFalse(legacyNoBackup.exists())
+        assertFalse(legacyCache.exists())
+        assertFalse(legacyFiles.exists())
     }
 
     @Test
@@ -204,8 +201,8 @@ class AndroidTorrentDownloadTest {
         MockWebServer().use { server ->
             val payload = "loopback-network-bypass-ok".encodeToByteArray()
             server.dispatcher = torrentRangeDispatcher(server, mapOf(0 to payload))
-            val provider = FakeTorrentSessionProvider(server, mapOf(0 to payload))
-            val scheduler = AndroidDownloadScheduler(context, provider).apply {
+            val client = FakeTorrentDownloadStreamClient(server, mapOf(0 to payload))
+            val scheduler = AndroidDownloadScheduler(context, client).apply {
                 unmeteredNetworkAvailable = { true }
             }
             val item = torrentDownloadItem(fileName = "loopback-${UUID.randomUUID()}.mp4")
@@ -230,12 +227,11 @@ class AndroidTorrentDownloadTest {
             val payload2 = "episode-two-payload".encodeToByteArray()
             server.dispatcher = torrentRangeDispatcher(server, mapOf(1 to payload1, 2 to payload2))
             val sharedHash = "0123456789abcdef0123456789abcdef01234567"
-            val provider = FakeTorrentSessionProvider(
+            val client = FakeTorrentDownloadStreamClient(
                 server = server,
                 filesByIndex = mapOf(1 to payload1, 2 to payload2),
-                serializePerHash = true,
             )
-            val scheduler = AndroidDownloadScheduler(context, provider).apply {
+            val scheduler = AndroidDownloadScheduler(context, client).apply {
                 unmeteredNetworkAvailable = { true }
             }
             val item1 = torrentDownloadItem(id = "s1", infoHash = sharedHash, fileIdx = 1, fileName = "s1-${UUID.randomUUID()}.mkv")
@@ -249,7 +245,7 @@ class AndroidTorrentDownloadTest {
                     async(Dispatchers.Default) { scheduler.execute(t2) { } },
                 )
                 assertEquals(listOf(false, false), results)
-                assertEquals(1, provider.maxConcurrentPerHash[sharedHash])
+                assertEquals(1, client.maxConcurrentOpens.get())
                 assertEquals("episode-one-payload", File(scheduler.directory, item1.fileName).readText())
                 assertEquals("episode-two-payload", File(scheduler.directory, item2.fileName).readText())
             } finally {
@@ -264,27 +260,33 @@ class AndroidTorrentDownloadTest {
             val exactBytes = "already-here".encodeToByteArray()
             val exactItem = torrentDownloadItem(fileName = "exact.mkv")
             File(dir, "exact.mkv.part").writeBytes(exactBytes)
-            val exactProvider = FakeTorrentSessionProvider(MockWebServer(), mapOf(0 to exactBytes))
+            val exactClient = FakeTorrentDownloadStreamClient(MockWebServer(), mapOf(0 to exactBytes))
             val exactOutput = transferTorrentDownload(
+                context = context,
                 item = exactItem,
+                source = requireNotNull(exactItem.resolvedTorrentSource),
                 directory = dir,
-                sessionProvider = exactProvider,
+                streamClient = exactClient,
+                initializeEngine = false,
                 onHeaders = { _, _ -> },
                 onProgress = { _, _ -> },
             )
             assertEquals("already-here", exactOutput.readText())
-            assertEquals(1, exactProvider.closeCount.get())
+            assertEquals(1, exactClient.closeCount.get())
 
             // Oversized .part gets deleted and redownloaded cleanly.
             MockWebServer().use { oversizedServer ->
                 oversizedServer.dispatcher = torrentRangeDispatcher(oversizedServer, mapOf(0 to exactBytes))
-                val oversizedProvider = FakeTorrentSessionProvider(oversizedServer, mapOf(0 to exactBytes))
+                val oversizedClient = FakeTorrentDownloadStreamClient(oversizedServer, mapOf(0 to exactBytes))
                 val oversizedItem = torrentDownloadItem(fileName = "oversized.mkv")
                 File(dir, "oversized.mkv.part").writeText("much-longer-corrupted-partial-file")
                 val oversizedOutput = transferTorrentDownload(
+                    context = context,
                     item = oversizedItem,
+                    source = requireNotNull(oversizedItem.resolvedTorrentSource),
                     directory = dir,
-                    sessionProvider = oversizedProvider,
+                    streamClient = oversizedClient,
+                    initializeEngine = false,
                     onHeaders = { _, _ -> },
                     onProgress = { _, _ -> },
                 )
@@ -304,8 +306,8 @@ class AndroidTorrentDownloadTest {
                     .setBody(Buffer().write(fullPayload))
                     .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
             }
-            val provider = FakeTorrentSessionProvider(server, mapOf(0 to fullPayload))
-            val scheduler = AndroidDownloadScheduler(context, provider).apply {
+            val client = FakeTorrentDownloadStreamClient(server, mapOf(0 to fullPayload))
+            val scheduler = AndroidDownloadScheduler(context, client).apply {
                 unmeteredNetworkAvailable = { true }
             }
             val item = torrentDownloadItem(fileName = "retry-reset-${UUID.randomUUID()}.mkv")
@@ -327,93 +329,38 @@ class AndroidTorrentDownloadTest {
         }
     }
 
-    @Test
-    fun cleanupTorrentArtifactsTriggersOnCompletionOnlyAfterPausedSiblingsFinish(): Unit = runBlocking {
-        val context = RuntimeEnvironment.getApplication()
-        MockWebServer().use { server ->
-            val payload1 = "episode-one-shared-torrent".encodeToByteArray()
-            val payload2 = "episode-two-shared-torrent".encodeToByteArray()
-            val sharedHash = "0123456789abcdef0123456789abcdef01234567"
-            server.dispatcher = torrentRangeDispatcher(server, mapOf(1 to payload1, 2 to payload2))
-            val provider = FakeTorrentSessionProvider(
-                server,
-                filesByIndex = mapOf(1 to payload1, 2 to payload2),
-            )
-            val scheduler = AndroidDownloadScheduler(context, provider).apply {
-                unmeteredNetworkAvailable = { true }
-            }
-            val ep1 = torrentDownloadItem(
-                id = "cleanup-ep1-${UUID.randomUUID()}",
-                infoHash = sharedHash,
-                fileIdx = 1,
-                fileName = "cleanup-ep1-${UUID.randomUUID()}.mkv",
-            )
-            val ep2 = torrentDownloadItem(
-                id = "cleanup-ep2-${UUID.randomUUID()}",
-                infoHash = sharedHash,
-                fileIdx = 2,
-                fileName = "cleanup-ep2-${UUID.randomUUID()}.mkv",
-            )
-            val transfer1 = scheduler.store.begin(ep1)
-            scheduler.store.begin(ep2)
-            scheduler.pause(ep2.fileName, DownloadPauseReasons.USER_APP)
-
-            try {
-                assertFalse(scheduler.execute(transfer1) { })
-                assertEquals(DownloadStatus.Completed, scheduler.store.get(ep1.fileName)?.item?.status)
-                assertTrue(provider.cleanedUpHashes.isEmpty())
-
-                val resumedEp2 = scheduler.store.begin(ep2.copy(status = DownloadStatus.Downloading))
-                assertFalse(scheduler.execute(resumedEp2) { })
-                assertEquals(DownloadStatus.Completed, scheduler.store.get(ep2.fileName)?.item?.status)
-                assertEquals(listOf(sharedHash), provider.cleanedUpHashes)
-            } finally {
-                scheduler.remove(ep1.fileName)
-                scheduler.remove(ep2.fileName)
-                File(scheduler.directory, ep1.fileName).delete()
-                File(scheduler.directory, ep2.fileName).delete()
-            }
-        }
-    }
-
-    private class FakeTorrentSessionProvider(
+    private class FakeTorrentDownloadStreamClient(
         private val server: MockWebServer,
         private val filesByIndex: Map<Int, ByteArray>,
-        private val serializePerHash: Boolean = false,
-    ) : TorrentSessionProvider {
+    ) : TorrentDownloadStreamClient {
         val openCount = AtomicInteger(0)
         val closeCount = AtomicInteger(0)
         val openedFileIndices = CopyOnWriteArrayList<Int?>()
-        val cleanedUpHashes = CopyOnWriteArrayList<String>()
-        val maxConcurrentPerHash = ConcurrentHashMap<String, Int>()
-        private val activePerHash = ConcurrentHashMap<String, AtomicInteger>()
-        private val perHashMutex = ConcurrentHashMap<String, Mutex>()
+        val maxConcurrentOpens = AtomicInteger(0)
+        private val activeOpens = AtomicInteger(0)
 
-        override suspend fun openStream(item: DownloadItem): TorrentStreamSession {
-            val hash = requireNotNull(item.torrentInfoHash)
-            val mutex = if (serializePerHash) perHashMutex.getOrPut(hash) { Mutex() } else null
-            mutex?.lock()
+        override suspend fun openDownloadStream(request: P2pStreamRequest): P2pDownloadStream {
             openCount.incrementAndGet()
-            openedFileIndices += item.torrentFileIdx
-            val active = activePerHash.getOrPut(hash) { AtomicInteger(0) }.incrementAndGet()
-            maxConcurrentPerHash.merge(hash, active, ::maxOf)
-            val idx = item.torrentFileIdx ?: 0
-            val size = filesByIndex[idx]?.size?.toLong()
-            return object : TorrentStreamSession {
-                override val streamUrl: String = server.url("/stream/$idx").toString()
-                override val fileSize: Long? = size
-                override val fileIndex: Int = idx
-                override fun consumeError(): String? = null
-                override suspend fun close() {
-                    closeCount.incrementAndGet()
-                    activePerHash[hash]?.decrementAndGet()
-                    mutex?.unlock()
-                }
+            openedFileIndices += request.fileIdx
+            val active = activeOpens.incrementAndGet()
+            while (true) {
+                val previousMax = maxConcurrentOpens.get()
+                if (active <= previousMax || maxConcurrentOpens.compareAndSet(previousMax, active)) break
             }
+            val idx = request.fileIdx ?: 0
+            val size = filesByIndex[idx]?.size?.toLong()
+            return P2pDownloadStream(
+                id = "stream-$idx-${openCount.get()}",
+                url = server.url("/stream/$idx").toString(),
+                fileSize = size,
+            )
         }
 
-        override suspend fun cleanupTorrentArtifacts(infoHash: String) {
-            cleanedUpHashes += infoHash
+        override suspend fun downloadStreamStats(streamId: String): P2pDownloadStreamStats? = null
+
+        override suspend fun closeDownloadStream(streamId: String) {
+            closeCount.incrementAndGet()
+            activeOpens.decrementAndGet()
         }
     }
 

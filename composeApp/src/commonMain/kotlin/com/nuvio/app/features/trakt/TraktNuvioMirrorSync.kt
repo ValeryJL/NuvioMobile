@@ -17,6 +17,7 @@ import com.nuvio.app.features.watchprogress.WatchProgressSourceLocal
 import com.nuvio.app.features.watchprogress.WatchProgressSourceTraktPlayback
 import com.nuvio.app.features.watchprogress.resolvedProgressKey
 import com.nuvio.app.features.watchprogress.withResolvedProgressKey
+import com.nuvio.app.features.tracking.TrackingRefreshIntent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -203,9 +204,10 @@ internal object TraktNuvioMirrorSync {
         scope.launch {
             mirrorMutex.withLock {
                 if (!isMirrorActive()) return@withLock
-                val progressState = TraktProgressRepository.uiState.value
-                if (progressState.hasLoadedRemoteProgress) {
-                    mirrorProgressSnapshotLocked(progressState.entries)
+                val syncState = TraktSyncRepository.state.value
+                val projection = TraktSyncRepository.projection.value
+                if (syncState.hasLoaded && syncState.snapshot.isInitialized) {
+                    mirrorProgressSnapshotLocked(projection.progress)
                 }
                 val activeProfileId = ProfileRepository.activeProfileId
                 if (lastMirroredWatchedProfileId != activeProfileId) {
@@ -231,10 +233,11 @@ internal object TraktNuvioMirrorSync {
         if (!isMirrorActive()) return@withLock
         val activeProfileId = ProfileRepository.activeProfileId
         runCatching {
-            TraktProgressRepository.refreshNow()
-            val progressState = TraktProgressRepository.uiState.value
-            if (progressState.errorMessage == null && progressState.hasLoadedRemoteProgress) {
-                mirrorProgressSnapshotLocked(progressState.entries)
+            TraktSyncRepository.refresh(TrackingRefreshIntent.USER_INITIATED)
+            val syncState = TraktSyncRepository.state.value
+            val projection = TraktSyncRepository.projection.value
+            if (syncState.errorMessage == null && syncState.hasLoaded && syncState.snapshot.isInitialized) {
+                mirrorProgressSnapshotLocked(projection.progress)
             }
         }.onFailure { error ->
             if (error is CancellationException) throw error

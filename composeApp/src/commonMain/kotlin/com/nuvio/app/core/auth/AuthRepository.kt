@@ -366,9 +366,13 @@ private class SupabaseSessionGatewayAdapter : AuthSessionGateway {
     }
 
     override suspend fun requiresMfaVerification(): Boolean {
-        val status = auth.mfa.status
-        if (status.enabled && !status.active) return true
-        if (status.active) return false
+        val status = runCatching { auth.mfa.status }
+            .onFailure { if (it is CancellationException) throw it }
+            .getOrNull()
+        if (status != null) {
+            if (status.enabled && !status.active) return true
+            if (status.active) return false
+        }
         val factors = runCatching { auth.mfa.retrieveFactorsForCurrentUser() }
             .onFailure { if (it is CancellationException) throw it }
             .getOrNull()
@@ -376,7 +380,7 @@ private class SupabaseSessionGatewayAdapter : AuthSessionGateway {
         val hasVerifiedTotp = factors.any {
             it.factorType.equals("totp", ignoreCase = true) && it.isVerified
         }
-        return hasVerifiedTotp && !status.active
+        return hasVerifiedTotp && status?.active != true
     }
 
     override suspend fun signOut() {
