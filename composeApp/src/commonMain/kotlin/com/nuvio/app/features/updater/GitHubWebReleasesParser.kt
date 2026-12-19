@@ -1,5 +1,7 @@
 package com.nuvio.app.features.updater
 
+import kotlin.text.RegexOption
+
 private val atomEntryRegex = Regex(
     "<entry\\b[^>]*>(.*?)</entry>",
     setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),

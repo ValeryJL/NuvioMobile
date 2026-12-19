@@ -79,6 +79,29 @@ class AndroidDownloadQueueTest {
     }
 
     @Test
+    fun batchEnqueueReplacesDuplicateEpisodeWithoutStartingStaleItem() {
+        val original = httpBatchRequest(1)
+        val replacement = original.copy(
+            episodeTitle = "Replacement Episode 1",
+            stream = original.stream.copy(url = "https://example.com/series/s01e01-replacement.mp4"),
+        )
+
+        val summary = DownloadsRepository.enqueueBatchFromStreams(
+            listOf(original, replacement, httpBatchRequest(2), httpBatchRequest(3)),
+        )
+
+        assertEquals(BatchDownloadEnqueueSummary(startedCount = 2, queuedCount = 1, failedCount = 0), summary)
+        val items = DownloadsRepository.uiState.value.items
+        val byEpisode = items.associateBy { it.episodeNumber }
+        assertEquals(3, items.size)
+        assertEquals("Replacement Episode 1", byEpisode[1]?.episodeTitle)
+        assertEquals("https://example.com/series/s01e01-replacement.mp4", byEpisode[1]?.sourceUrl)
+        assertEquals(DownloadStatus.Downloading, byEpisode[1]?.status)
+        assertEquals(DownloadStatus.Downloading, byEpisode[2]?.status)
+        assertEquals(DownloadStatus.Queued, byEpisode[3]?.status)
+    }
+
+    @Test
     fun pauseActiveDownloadsStopsQueueWithoutPromotingAndResumeRespectsLimit() {
         val summary = DownloadsRepository.enqueueBatchFromStreams((1..4).map(::httpBatchRequest))
         assertEquals(2, summary.startedCount)

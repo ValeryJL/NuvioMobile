@@ -203,7 +203,6 @@ object DownloadsRepository {
         val baseNow = DownloadsClock.nowEpochMs()
         val currentItems = _uiState.value.items.toMutableList()
         val batchItems = mutableListOf<DownloadItem>()
-        val toStart = mutableListOf<DownloadItem>()
         var failedCount = 0
         var insufficientStorageCount = 0
 
@@ -218,13 +217,11 @@ object DownloadsRepository {
                 }
                 is PreparedUpsert.Ready -> {
                     batchItems += result.item
-                    if (result.item.status == DownloadStatus.Downloading) {
-                        toStart += result.item
-                    }
                 }
             }
         }
 
+        val toStart = batchItems.filter { it.status == DownloadStatus.Downloading }
         if (batchItems.isNotEmpty()) {
             currentItems.addAll(0, batchItems)
             publish(currentItems)
@@ -506,6 +503,8 @@ object DownloadsRepository {
         )
 
         val existing = currentItems.firstOrNull { it.logicalContentKey == logicalKey }
+            ?: pendingBatch.firstOrNull { it.logicalContentKey == logicalKey }
+        val existingIsPersisted = existing != null && currentItems.any { it.id == existing.id }
         val knownIncomingBytes = rawItem.totalBytes
             ?: request.stream.behaviorHints.videoSize?.takeIf { it > 0L }
         val storageAvailable = hasSufficientStorageForNewDownload(
@@ -521,9 +520,11 @@ object DownloadsRepository {
         var replacedExisting = false
         if (existing != null) {
             replacedExisting = true
-            activeHandles.remove(existing.id)?.cancel()
-            DownloadsPlatformDownloader.removeFile(playableLocalFileUri(existing) ?: existing.localFileUri)
-            DownloadsPlatformDownloader.removePartialFile(existing.fileName)
+            if (existingIsPersisted) {
+                activeHandles.remove(existing.id)?.cancel()
+                DownloadsPlatformDownloader.removeFile(playableLocalFileUri(existing) ?: existing.localFileUri)
+                DownloadsPlatformDownloader.removePartialFile(existing.fileName)
+            }
             currentItems.removeAll { it.id == existing.id }
         }
         pendingBatch.removeAll { it.logicalContentKey == logicalKey }
