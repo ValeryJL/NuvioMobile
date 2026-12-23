@@ -47,8 +47,10 @@ import org.jetbrains.compose.resources.stringResource
 fun DetailCastSection(
     cast: List<MetaPerson>,
     modifier: Modifier = Modifier,
+    title: String = stringResource(Res.string.settings_meta_cast),
     showHeader: Boolean = true,
     horizontalScrollPadding: Dp = 0.dp,
+    allowNameLookupClick: Boolean = false,
     onCastClick: ((MetaPerson, String?) -> Unit)? = null,
     sharedTransitionScope: SharedTransitionScope? = null,
     animatedVisibilityScope: AnimatedVisibilityScope? = null,
@@ -56,7 +58,7 @@ fun DetailCastSection(
     if (cast.isEmpty()) return
 
     DetailSection(
-        title = stringResource(Res.string.settings_meta_cast),
+        title = title,
         modifier = modifier,
         showHeader = showHeader,
     ) {
@@ -77,13 +79,17 @@ fun DetailCastSection(
                     val sharedTransitionKey = person.tmdbId
                         ?.takeIf { it > 0 }
                         ?.let { castAvatarSharedTransitionKey(it, occurrenceIndex = index) }
+                    val isClickable = onCastClick != null && (
+                        (person.tmdbId != null && person.tmdbId > 0) ||
+                            (allowNameLookupClick && person.name.isNotBlank())
+                    )
                     CastItem(
                         person = person,
                         sharedTransitionKey = sharedTransitionKey,
                         sizing = sizing,
                         sharedTransitionScope = sharedTransitionScope,
                         animatedVisibilityScope = animatedVisibilityScope,
-                        onClick = if (onCastClick != null && person.tmdbId != null && person.tmdbId > 0) {
+                        onClick = if (isClickable) {
                             { onCastClick(person, sharedTransitionKey) }
                         } else {
                             null

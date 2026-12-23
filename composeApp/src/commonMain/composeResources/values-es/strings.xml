@@ -493,7 +493,8 @@
     <string name="compose_search_empty_no_results_title">No se encontraron resultados</string>
     <string name="compose_search_empty_no_search_catalogs_message">Tus complementos instalados no exponen búsqueda de catálogo.</string>
     <string name="compose_search_empty_no_search_catalogs_title">No hay catálogos de búsqueda</string>
-    <string name="compose_search_placeholder">Buscar películas, series...</string>
+    <string name="compose_search_people_section">Personas</string>
+    <string name="compose_search_placeholder">Buscar películas, series, actores...</string>
     <string name="compose_search_recent_searches">Búsquedas recientes</string>
     <string name="compose_search_remove_recent_search">Eliminar búsqueda reciente</string>
     <string name="compose_settings_category_about">Acerca de</string>
@@ -1622,6 +1623,10 @@
     <string name="person_age">(edad %1$d)</string>
     <string name="person_born">Nació %1$s%2$s</string>
     <string name="person_died">Murió %1$s</string>
+    <string name="person_filter_all">Todos</string>
+    <string name="person_filter_movies">Películas</string>
+    <string name="person_filter_series">Series</string>
+    <string name="person_filter_empty">No hay títulos en esta categoría</string>
     <string name="person_known_for">Conocido por: %1$s</string>
     <string name="person_latest">Más reciente</string>
     <string name="person_load_failed">No se pudieron cargar los detalles de %1$s</string>

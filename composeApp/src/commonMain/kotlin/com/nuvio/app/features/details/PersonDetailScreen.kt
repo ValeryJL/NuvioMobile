@@ -7,6 +7,7 @@ import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.animation.fadeIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -31,6 +32,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -79,6 +82,22 @@ import org.jetbrains.compose.resources.getString
 import org.jetbrains.compose.resources.stringResource
 import com.nuvio.app.navigation.LocalUseNativeNavigation
 
+internal enum class PersonCreditsFilter {
+    ALL,
+    MOVIES,
+    SERIES,
+}
+
+internal fun filterPersonCredits(
+    movieCredits: List<MetaPreview>,
+    tvCredits: List<MetaPreview>,
+    filter: PersonCreditsFilter,
+): List<MetaPreview> = when (filter) {
+    PersonCreditsFilter.ALL -> (movieCredits + tvCredits).distinctBy { "${it.type}:${it.id}" }
+    PersonCreditsFilter.MOVIES -> movieCredits.distinctBy { "${it.type}:${it.id}" }
+    PersonCreditsFilter.SERIES -> tvCredits.distinctBy { "${it.type}:${it.id}" }
+}
+
 private sealed interface PersonDetailUiState {
     data object Loading : PersonDetailUiState
     data class Success(val personDetail: PersonDetail) : PersonDetailUiState
@@ -100,6 +119,7 @@ fun PersonDetailScreen(
     modifier: Modifier = Modifier,
 ) {
     var uiState by remember(personId) { mutableStateOf<PersonDetailUiState>(PersonDetailUiState.Loading) }
+    var retryCount by remember(personId) { mutableStateOf(0) }
     val watchedUiState by remember {
         WatchedRepository.ensureLoaded()
         WatchedRepository.uiState
@@ -107,7 +127,7 @@ fun PersonDetailScreen(
     val fullyWatchedSeriesKeys by WatchedRepository.fullyWatchedSeriesKeys.collectAsStateWithLifecycle()
     val resolvedAvatarTransitionKey = avatarTransitionKey ?: castAvatarSharedTransitionKey(personId)
 
-    LaunchedEffect(personId) {
+    LaunchedEffect(personId, retryCount) {
         uiState = PersonDetailUiState.Loading
         val detail = TmdbMetadataService.fetchPersonDetail(
             personId = personId,
@@ -141,8 +161,7 @@ fun PersonDetailScreen(
             is PersonDetailUiState.Error -> PersonDetailError(
                 message = state.message,
                 onRetry = {
-                    uiState = PersonDetailUiState.Loading
-                    // Retry will be triggered by the LaunchedEffect above if we reset
+                    retryCount += 1
                 },
             )
             is PersonDetailUiState.Success -> PersonDetailContent(
@@ -201,9 +220,18 @@ private fun PersonDetailContent(
     }
     val accentColor = MaterialTheme.colorScheme.primary
 
-    val allCredits = remember(person.movieCredits, person.tvCredits) {
-        (person.movieCredits + person.tvCredits)
-            .distinctBy { it.id }
+    var selectedFilter by remember(person.tmdbId) { mutableStateOf(PersonCreditsFilter.ALL) }
+    val movieCreditsUnique = remember(person.movieCredits) {
+        filterPersonCredits(person.movieCredits, person.tvCredits, PersonCreditsFilter.MOVIES)
+    }
+    val tvCreditsUnique = remember(person.tvCredits) {
+        filterPersonCredits(person.movieCredits, person.tvCredits, PersonCreditsFilter.SERIES)
+    }
+    val allCreditsUnique = remember(person.movieCredits, person.tvCredits) {
+        filterPersonCredits(person.movieCredits, person.tvCredits, PersonCreditsFilter.ALL)
+    }
+    val allCredits = remember(person.movieCredits, person.tvCredits, selectedFilter) {
+        filterPersonCredits(person.movieCredits, person.tvCredits, selectedFilter)
     }
 
     val todayDate = remember { CurrentDateProvider.todayIsoDate() }
@@ -283,6 +311,11 @@ private fun PersonDetailContent(
                 if (useWideLayout) {
                     WidePersonDetailContent(
                         person = person,
+                        selectedFilter = selectedFilter,
+                        onFilterSelected = { selectedFilter = it },
+                        allCount = allCreditsUnique.size,
+                        movieCount = movieCreditsUnique.size,
+                        tvCount = tvCreditsUnique.size,
                         popularCredits = popularCredits,
                         latestCredits = latestCredits,
                         upcomingCredits = upcomingCredits,
@@ -310,6 +343,28 @@ private fun PersonDetailContent(
                             sharedTransitionScope = sharedTransitionScope,
                             animatedVisibilityScope = animatedVisibilityScope,
                         )
+
+                        if (allCreditsUnique.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(20.dp))
+                            PersonCreditsFilterRow(
+                                selectedFilter = selectedFilter,
+                                allCount = allCreditsUnique.size,
+                                movieCount = movieCreditsUnique.size,
+                                tvCount = tvCreditsUnique.size,
+                                onFilterSelected = { selectedFilter = it },
+                                modifier = Modifier.padding(horizontal = 20.dp),
+                            )
+                        }
+
+                        if (allCreditsUnique.isNotEmpty() && allCredits.isEmpty()) {
+                            Spacer(modifier = Modifier.height(24.dp))
+                            Text(
+                                text = stringResource(Res.string.person_filter_empty),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 20.dp),
+                            )
+                        }
 
                         if (popularCredits.isNotEmpty()) {
                             Spacer(modifier = Modifier.height(24.dp))
@@ -365,6 +420,11 @@ private const val HAPTIC_TRIGGER_SCROLL_THRESHOLD_PX = 56
 @OptIn(ExperimentalSharedTransitionApi::class)
 private fun WidePersonDetailContent(
     person: PersonDetail,
+    selectedFilter: PersonCreditsFilter,
+    onFilterSelected: (PersonCreditsFilter) -> Unit,
+    allCount: Int,
+    movieCount: Int,
+    tvCount: Int,
     popularCredits: List<MetaPreview>,
     latestCredits: List<MetaPreview>,
     upcomingCredits: List<MetaPreview>,
@@ -407,6 +467,24 @@ private fun WidePersonDetailContent(
                 .padding(start = 40.dp, bottom = 40.dp),
             verticalArrangement = Arrangement.spacedBy(34.dp),
         ) {
+            if (allCount > 0) {
+                PersonCreditsFilterRow(
+                    selectedFilter = selectedFilter,
+                    allCount = allCount,
+                    movieCount = movieCount,
+                    tvCount = tvCount,
+                    onFilterSelected = onFilterSelected,
+                )
+            }
+
+            if (allCount > 0 && popularCredits.isEmpty() && latestCredits.isEmpty() && upcomingCredits.isEmpty()) {
+                Text(
+                    text = stringResource(Res.string.person_filter_empty),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
             if (popularCredits.isNotEmpty()) {
                 DetailPosterRailSection(
                     title = stringResource(Res.string.person_popular),
@@ -479,7 +557,7 @@ private fun PersonIdentitySidebar(
         Modifier
     }
     val credits = remember(person.movieCredits, person.tvCredits) {
-        (person.movieCredits + person.tvCredits).distinctBy { it.id }
+        (person.movieCredits + person.tvCredits).distinctBy { "${it.type}:${it.id}" }
     }
     val creditSummary = remember(credits) {
         buildCreditSummary(credits)
@@ -572,6 +650,48 @@ private fun PersonIdentitySidebar(
                     collapsedMaxLines = 12,
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun PersonCreditsFilterRow(
+    selectedFilter: PersonCreditsFilter,
+    allCount: Int,
+    movieCount: Int,
+    tvCount: Int,
+    onFilterSelected: (PersonCreditsFilter) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val options = listOf(
+        Triple(PersonCreditsFilter.ALL, stringResource(Res.string.person_filter_all), allCount),
+        Triple(PersonCreditsFilter.MOVIES, stringResource(Res.string.person_filter_movies), movieCount),
+        Triple(PersonCreditsFilter.SERIES, stringResource(Res.string.person_filter_series), tvCount),
+    )
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        options.forEach { (filter, label, count) ->
+            val displayLabel = if (count > 0) "$label ($count)" else label
+            FilterChip(
+                selected = selectedFilter == filter,
+                onClick = { onFilterSelected(filter) },
+                label = {
+                    Text(
+                        text = displayLabel,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                shape = RoundedCornerShape(999.dp),
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.22f),
+                    selectedLabelColor = MaterialTheme.colorScheme.onSurface,
+                ),
+            )
         }
     }
 }

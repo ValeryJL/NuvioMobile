@@ -1,8 +1,14 @@
 package com.nuvio.app.features.search
 
+import com.nuvio.app.features.addons.AddonCatalog
+import com.nuvio.app.features.addons.AddonExtraProperty
 import com.nuvio.app.features.addons.AddonManifest
 import com.nuvio.app.features.addons.AddonResource
 import com.nuvio.app.features.addons.ManagedAddon
+import com.nuvio.app.features.details.MetaPerson
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -146,6 +152,58 @@ class SearchRequestStateTest {
                 SearchRepository.discoverUiState.value.emptyStateReason,
             )
         } finally {
+            SearchRepository.reset()
+        }
+    }
+
+    @Test
+    fun `hasResults is true when only people are present`() {
+        val state = SearchUiState(
+            people = listOf(MetaPerson(name = "Tom Hanks", tmdbId = 31)),
+        )
+        assertTrue(state.hasResults)
+        assertFalse(SearchUiState().hasResults)
+    }
+
+    @Test
+    fun `search publishes people and clears empty state even when catalog search fails`() = runBlocking {
+        val searchableAddon = ManagedAddon(
+            manifestUrl = "http://127.0.0.1:1/manifest.json",
+            manifest = AddonManifest(
+                id = "failing-search",
+                name = "Failing Search",
+                description = "",
+                version = "1.0.0",
+                resources = listOf(AddonResource(name = "catalog", types = listOf("movie"))),
+                types = listOf("movie"),
+                catalogs = listOf(
+                    AddonCatalog(
+                        type = "movie",
+                        id = "top",
+                        name = "Top",
+                        extra = listOf(AddonExtraProperty(name = "search", isRequired = false)),
+                    ),
+                ),
+                transportUrl = "http://127.0.0.1:1/manifest.json",
+            ),
+        )
+        val originalSearcher = SearchRepository.personSearcher
+        val expectedPeople = listOf(MetaPerson(name = "Tom Hanks", tmdbId = 31, knownForDepartment = "Acting"))
+
+        try {
+            SearchRepository.reset()
+            SearchRepository.personSearcher = { expectedPeople }
+            SearchRepository.search(query = "Tom Hanks", addons = listOf(searchableAddon))
+
+            val settled = withTimeout(5_000) {
+                SearchRepository.uiState.first { !it.isLoading && it.hasResults }
+            }
+            assertEquals(expectedPeople, settled.people)
+            assertTrue(settled.sections.isEmpty())
+            assertEquals(null, settled.emptyStateReason)
+            assertEquals(null, settled.errorMessage)
+        } finally {
+            SearchRepository.personSearcher = originalSearcher
             SearchRepository.reset()
         }
     }

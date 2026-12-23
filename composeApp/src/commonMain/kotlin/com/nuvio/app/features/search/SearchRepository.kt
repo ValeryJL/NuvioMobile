@@ -20,11 +20,14 @@ import com.nuvio.app.features.catalog.fetchCatalogPage
 import com.nuvio.app.features.catalog.mergeCatalogItems
 import com.nuvio.app.features.catalog.nextCatalogPaginationState
 import com.nuvio.app.features.catalog.supportsPagination
+import com.nuvio.app.features.details.MetaPerson
 import com.nuvio.app.features.home.HomeCatalogSettingsRepository
 import com.nuvio.app.features.home.HomeCatalogSection
 import com.nuvio.app.features.home.MetaPreview
 import com.nuvio.app.features.home.filterReleasedItems
 import com.nuvio.app.core.poster.withCustomPosterUrls
+import com.nuvio.app.features.tmdb.TmdbMetadataService
+import com.nuvio.app.features.tmdb.TmdbSettingsRepository
 import com.nuvio.app.features.watchprogress.CurrentDateProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -74,6 +77,9 @@ object SearchRepository {
     private var lastRequestKey: String? = null
     private var discoverSources: List<DiscoverCatalogOption> = emptyList()
     private var lastDiscoverRequestKey: DiscoverRequestKey? = null
+    internal var personSearcher: suspend (String) -> List<MetaPerson> = { query ->
+        TmdbMetadataService.searchPeople(query)
+    }
 
     fun search(
         query: String,
@@ -127,6 +133,10 @@ object SearchRepository {
             append('|')
             append(hasPendingAddonManifests)
             append('|')
+            append(TmdbMetadataService.isPersonLookupAvailable())
+            append('|')
+            append(TmdbSettingsRepository.snapshot().language)
+            append('|')
             append(
                 requests.joinToString(separator = "|") { request ->
                     "${request.addon.manifestUrl}:${request.type}:${request.catalogId}"
@@ -155,14 +165,14 @@ object SearchRepository {
         _uiState.value = SearchUiState(isLoading = true)
 
         activeJob = scope.launch {
-            val resultChannel = Channel<IndexedSearchResult>(Channel.UNLIMITED)
+            val resultChannel = Channel<SearchResultEvent>(Channel.UNLIMITED)
             val jobs = loaders.mapIndexed { index, load ->
                 launch {
                     runCatching { load() }
                         .fold(
                             onSuccess = { section ->
                                 resultChannel.trySend(
-                                    IndexedSearchResult(
+                                    SearchResultEvent.Catalog(
                                         index = index,
                                         section = section,
                                     ),
@@ -171,7 +181,7 @@ object SearchRepository {
                             onFailure = { error ->
                                 if (error is CancellationException) throw error
                                 resultChannel.trySend(
-                                    IndexedSearchResult(
+                                    SearchResultEvent.Catalog(
                                         index = index,
                                         error = error,
                                     ),
@@ -180,20 +190,34 @@ object SearchRepository {
                         )
                 }
             }
+            val peopleJob = launch {
+                val matchedPeople = runCatching { personSearcher(normalizedQuery) }
+                    .onFailure { error ->
+                        if (error is CancellationException) throw error
+                        log.w(error) { "Person search failed for '$normalizedQuery'" }
+                    }
+                    .getOrDefault(emptyList())
+                resultChannel.trySend(SearchResultEvent.People(matchedPeople))
+            }
             val closeChannelJob = launch {
-                jobs.joinAll()
+                (jobs + peopleJob).joinAll()
                 resultChannel.close()
             }
-            val results = arrayOfNulls<IndexedSearchResult>(loaders.size)
+            val results = arrayOfNulls<SearchResultEvent.Catalog>(loaders.size)
+            var people = emptyList<MetaPerson>()
 
             try {
                 for (result in resultChannel) {
-                    results[result.index] = result
+                    when (result) {
+                        is SearchResultEvent.Catalog -> results[result.index] = result
+                        is SearchResultEvent.People -> people = result.people
+                    }
                     val sections = results.orderedSections()
-                    if (sections.isNotEmpty()) {
+                    if (sections.isNotEmpty() || people.isNotEmpty()) {
                         _uiState.value = SearchUiState(
                             isLoading = true,
                             sections = sections,
+                            people = people,
                         )
                     }
                 }
@@ -206,17 +230,19 @@ object SearchRepository {
             val sections = results.orderedSections()
             val firstFailure = completedResults.firstNotNullOfOrNull { result -> result.error?.let { it.serverMessage() ?: it.message } }
             val allFailed = completedResults.isNotEmpty() && completedResults.all { it.error != null }
+            val hasAnyResults = sections.isNotEmpty() || people.isNotEmpty()
 
             _uiState.value = SearchUiState(
-                isLoading = sections.isEmpty() && hasPendingAddonManifests,
+                isLoading = !hasAnyResults && hasPendingAddonManifests,
                 sections = sections,
+                people = people,
                 emptyStateReason = when {
-                    sections.isNotEmpty() -> null
+                    hasAnyResults -> null
                     hasPendingAddonManifests -> null
                     allFailed -> SearchEmptyStateReason.RequestFailed
                     else -> SearchEmptyStateReason.NoResults
                 },
-                errorMessage = if (allFailed) firstFailure else null,
+                errorMessage = if (!hasAnyResults && allFailed) firstFailure else null,
             )
         }
     }
@@ -632,13 +658,19 @@ object SearchRepository {
     }
 }
 
-private data class IndexedSearchResult(
-    val index: Int,
-    val section: HomeCatalogSection? = null,
-    val error: Throwable? = null,
-)
+private sealed interface SearchResultEvent {
+    data class Catalog(
+        val index: Int,
+        val section: HomeCatalogSection? = null,
+        val error: Throwable? = null,
+    ) : SearchResultEvent
 
-private fun Array<IndexedSearchResult?>.orderedSections(): List<HomeCatalogSection> =
+    data class People(
+        val people: List<MetaPerson>,
+    ) : SearchResultEvent
+}
+
+private fun Array<SearchResultEvent.Catalog?>.orderedSections(): List<HomeCatalogSection> =
     mapNotNull { result -> result?.section }
 
 private fun CatalogPage.withUnreleasedFilter(): CatalogPage {

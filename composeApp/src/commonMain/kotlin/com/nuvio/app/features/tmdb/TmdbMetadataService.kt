@@ -48,6 +48,10 @@ object TmdbMetadataService {
     private val collectionCache = mutableMapOf<String, Pair<String?, List<MetaPreview>>>()
     private val trailerCache = mutableMapOf<String, List<MetaTrailer>>()
     private val personCache = mutableMapOf<String, PersonDetail>()
+    private val personSearchCache = linkedMapOf<String, List<MetaPerson>>()
+    private val personSearchCacheLock = SynchronizedObject()
+
+    fun isPersonLookupAvailable(): Boolean = TmdbSettingsRepository.effectiveApiKey().isNotBlank()
     private val entityBrowseCache = mutableMapOf<String, TmdbEntityBrowseData>()
     private val entityHeaderCache = mutableMapOf<String, TmdbEntityHeader>()
     private val entityRailCache = mutableMapOf<String, List<MetaPreview>>()
@@ -87,7 +91,7 @@ object TmdbMetadataService {
         preferCrewCredits: Boolean? = null,
     ): PersonDetail? = withContext(Dispatchers.Default) {
         val settings = TmdbSettingsRepository.snapshot()
-        if (!settings.enabled) return@withContext null
+        if (TmdbSettingsRepository.effectiveApiKey().isBlank()) return@withContext null
         val language = normalizeTmdbLanguage(settings.language)
         val cacheKey = "$personId:${preferCrewCredits?.toString() ?: "auto"}:$language"
         personCache[cacheKey]?.let { return@withContext it }
@@ -239,7 +243,50 @@ object TmdbMetadataService {
         }
     }
 
-    private fun shouldPreferCrewCredits(knownForDepartment: String?): Boolean {
+    suspend fun searchPeople(
+        query: String,
+        limit: Int = 15,
+    ): List<MetaPerson> = withContext(Dispatchers.Default) {
+        val normalizedQuery = query.trim()
+        if (normalizedQuery.length < 2 || !isPersonLookupAvailable()) return@withContext emptyList()
+        val language = normalizeTmdbLanguage(TmdbSettingsRepository.snapshot().language)
+        val cacheKey = "${normalizedQuery.lowercase()}:$language:$limit"
+        synchronized(personSearchCacheLock) {
+            personSearchCache[cacheKey]?.let { return@withContext it }
+        }
+
+        val response = fetch<TmdbPersonSearchResponse>(
+            endpoint = "search/person",
+            query = mapOf(
+                "query" to normalizedQuery,
+                "language" to language,
+                "include_adult" to "false",
+                "page" to "1",
+            ),
+        ) ?: return@withContext emptyList()
+
+        val mapped = mapPersonSearchResults(
+            results = response.results,
+            preferredLanguage = language,
+            limit = limit,
+        )
+        synchronized(personSearchCacheLock) {
+            personSearchCache[cacheKey] = mapped
+            if (personSearchCache.size > 64) {
+                personSearchCache.remove(personSearchCache.keys.first())
+            }
+        }
+        mapped
+    }
+
+    suspend fun resolvePersonByName(name: String): MetaPerson? {
+        val normalizedName = name.trim()
+        if (normalizedName.isBlank() || !isPersonLookupAvailable()) return null
+        val candidates = searchPeople(query = normalizedName, limit = 5)
+        return selectBestPersonMatch(normalizedName, candidates)
+    }
+
+    internal fun shouldPreferCrewCredits(knownForDepartment: String?): Boolean {
         val department = knownForDepartment?.trim()?.lowercase() ?: return false
         return department.isNotBlank() && department != "acting" && department != "actors"
     }
@@ -2105,6 +2152,80 @@ private data class TmdbEpisodeResponse(
 )
 
 // ─── Person Detail Models ───
+
+@Serializable
+internal data class TmdbPersonSearchResponse(
+    val results: List<TmdbPersonSearchItem> = emptyList(),
+)
+
+@Serializable
+internal data class TmdbPersonSearchItem(
+    val id: Int = 0,
+    val name: String? = null,
+    @SerialName("original_name") val originalName: String? = null,
+    @SerialName("profile_path") val profilePath: String? = null,
+    @SerialName("known_for_department") val knownForDepartment: String? = null,
+    @SerialName("known_for") val knownFor: List<TmdbPersonKnownForItem> = emptyList(),
+)
+
+@Serializable
+internal data class TmdbPersonKnownForItem(
+    val title: String? = null,
+    val name: String? = null,
+    @SerialName("original_title") val originalTitle: String? = null,
+    @SerialName("original_name") val originalName: String? = null,
+    @SerialName("media_type") val mediaType: String? = null,
+)
+
+internal fun mapPersonSearchResults(
+    results: List<TmdbPersonSearchItem>,
+    preferredLanguage: String,
+    limit: Int = 15,
+): List<MetaPerson> {
+    val seen = mutableSetOf<Int>()
+    return results
+        .asSequence()
+        .filter { it.id > 0 && seen.add(it.id) }
+        .mapNotNull { item ->
+            val resolvedName = resolvePersonName(
+                localizedName = item.name,
+                originalName = item.originalName,
+                preferredLanguage = preferredLanguage,
+            ) ?: return@mapNotNull null
+            val department = item.knownForDepartment?.trim()?.takeIf(String::isNotBlank)
+            val knownForTitle = item.knownFor.firstNotNullOfOrNull { known ->
+                resolvePersonName(
+                    localizedName = known.title ?: known.name,
+                    originalName = known.originalTitle ?: known.originalName,
+                    preferredLanguage = preferredLanguage,
+                )
+            }
+            MetaPerson(
+                name = resolvedName,
+                role = knownForTitle ?: department,
+                photo = buildImageUrl(item.profilePath, "w500"),
+                tmdbId = item.id,
+                knownForDepartment = department,
+            )
+        }
+        .take(limit)
+        .toList()
+}
+
+internal fun selectBestPersonMatch(
+    queryName: String,
+    candidates: List<MetaPerson>,
+): MetaPerson? {
+    val validCandidates = candidates.filter { it.tmdbId != null && it.tmdbId > 0 }
+    if (validCandidates.isEmpty()) return null
+    val normalizedQuery = queryName.trim().replace(Regex("\\s+"), " ").lowercase()
+    val exactMatches = validCandidates.filter { candidate ->
+        candidate.name.trim().replace(Regex("\\s+"), " ").lowercase() == normalizedQuery
+    }
+    return exactMatches.firstOrNull { !it.photo.isNullOrBlank() }
+        ?: exactMatches.firstOrNull()
+        ?: validCandidates.first()
+}
 
 @Serializable
 private data class TmdbPersonResponse(

@@ -55,6 +55,8 @@ import com.nuvio.app.core.ui.ScreenActivityEffect
 import com.nuvio.app.features.addons.AddonRepository
 import com.nuvio.app.features.addons.firstEnabledManifestError
 import com.nuvio.app.features.addons.hasPendingEnabledManifests
+import com.nuvio.app.features.details.MetaPerson
+import com.nuvio.app.features.details.components.DetailCastSection
 import com.nuvio.app.features.home.HomeCatalogSettingsRepository
 import com.nuvio.app.features.home.MetaPreview
 import com.nuvio.app.features.home.buildAddonCatalogRefreshSignature
@@ -83,6 +85,7 @@ import nuvio.composeapp.generated.resources.compose_search_empty_no_results_mess
 import nuvio.composeapp.generated.resources.compose_search_empty_no_results_title
 import nuvio.composeapp.generated.resources.compose_search_empty_no_search_catalogs_message
 import nuvio.composeapp.generated.resources.compose_search_empty_no_search_catalogs_title
+import nuvio.composeapp.generated.resources.compose_search_people_section
 import nuvio.composeapp.generated.resources.compose_search_placeholder
 import nuvio.composeapp.generated.resources.compose_search_recent_searches
 import nuvio.composeapp.generated.resources.compose_search_remove_recent_search
@@ -94,6 +97,7 @@ fun SearchScreen(
     listState: LazyListState = rememberLazyListState(),
     onPosterClick: ((MetaPreview) -> Unit)? = null,
     onPosterLongClick: ((MetaPreview) -> Unit)? = null,
+    onPersonClick: ((MetaPerson, String?) -> Unit)? = null,
     searchFocusRequestCount: Int = 0,
     scrollToTopRequests: Flow<Unit> = emptyFlow(),
 ) {
@@ -187,12 +191,12 @@ fun SearchScreen(
             }
     }
 
-    ScreenActivityEffect(query, lastRequestedQuery, uiState.isLoading, uiState.sections) { screenActive ->
+    ScreenActivityEffect(query, lastRequestedQuery, uiState.isLoading, uiState.hasResults) { screenActive ->
         if (!screenActive) return@ScreenActivityEffect
         val normalizedQuery = query.trim()
         if (normalizedQuery.isBlank()) return@ScreenActivityEffect
         if (lastRequestedQuery != normalizedQuery) return@ScreenActivityEffect
-        if (uiState.isLoading || uiState.sections.isEmpty()) return@ScreenActivityEffect
+        if (uiState.isLoading || !uiState.hasResults) return@ScreenActivityEffect
         SearchHistoryRepository.recordSearch(normalizedQuery)
     }
 
@@ -342,7 +346,7 @@ fun SearchScreen(
                         }
                     }
 
-                    (uiState.isLoading || addonManifestsLoading) && uiState.sections.isEmpty() -> {
+                    (uiState.isLoading || addonManifestsLoading) && !uiState.hasResults -> {
                         items(2) {
                             HomeSkeletonRow(
                                 horizontalPadding = homeSectionPadding,
@@ -350,7 +354,7 @@ fun SearchScreen(
                         }
                     }
 
-                    uiState.sections.isEmpty() -> {
+                    !uiState.hasResults -> {
                         item {
                             SearchEmptyStateCard(
                                 reason = uiState.emptyStateReason,
@@ -376,6 +380,21 @@ fun SearchScreen(
                     }
 
                     else -> {
+                        if (uiState.people.isNotEmpty()) {
+                            item(key = "search_people") {
+                                DetailCastSection(
+                                    cast = uiState.people,
+                                    title = stringResource(Res.string.compose_search_people_section),
+                                    modifier = Modifier
+                                        .padding(horizontal = homeSectionPadding)
+                                        .padding(bottom = 12.dp),
+                                    horizontalScrollPadding = homeSectionPadding,
+                                    onCastClick = onPersonClick?.let { callback ->
+                                        { person, _ -> callback(person, null) }
+                                    },
+                                )
+                            }
+                        }
                         items(
                             items = uiState.sections.withDuplicateSafeLazyKeys { section -> section.key },
                             key = { section -> section.lazyKey },

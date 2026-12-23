@@ -150,6 +150,7 @@ import com.nuvio.app.features.shuffle.shufflePrimaryAction
 import com.nuvio.app.features.profiles.ProfileRepository
 import com.nuvio.app.features.streams.rememberPlaybackAvailability
 import com.nuvio.app.features.streams.StreamAutoPlayPolicy
+import com.nuvio.app.features.tmdb.TmdbMetadataService
 import com.nuvio.app.features.tmdb.TmdbSettingsRepository
 import com.nuvio.app.features.tmdb.TmdbService
 import com.nuvio.app.features.trakt.TraktAuthRepository
@@ -247,6 +248,9 @@ fun MetaDetailsScreen(
         TmdbSettingsRepository.ensureLoaded()
         TmdbSettingsRepository.uiState
     }.collectAsStateWithLifecycle()
+    val allowCastNameLookup = remember(tmdbSettingsUiState.apiKey) {
+        TmdbMetadataService.isPersonLookupAvailable()
+    }
     val libraryUiState by remember {
         LibraryRepository.ensureLoaded()
         LibraryRepository.uiState
@@ -1411,6 +1415,7 @@ fun MetaDetailsScreen(
                                         onSeasonLongPress = { season -> selectedSeasonForActions = season },
                                         onOpenMeta = onOpenMeta,
                                         onCastClick = onCastClick,
+                                        allowCastNameLookup = allowCastNameLookup,
                                         onCompanyClick = onCompanyClick,
                                         sharedTransitionScope = sharedTransitionScope,
                                         animatedVisibilityScope = animatedVisibilityScope,
@@ -2221,6 +2226,7 @@ private fun LazyListScope.configuredMetaSectionItems(
     onSeasonLongPress: (Int) -> Unit,
     onOpenMeta: ((MetaPreview) -> Unit)?,
     onCastClick: ((MetaPerson, String?) -> Unit)?,
+    allowCastNameLookup: Boolean = false,
     onCompanyClick: ((MetaCompany, String) -> Unit)?,
     sharedTransitionScope: SharedTransitionScope?,
     animatedVisibilityScope: AnimatedVisibilityScope?,
@@ -2282,6 +2288,7 @@ private fun LazyListScope.configuredMetaSectionItems(
                     onSeasonLongPress = onSeasonLongPress,
                     onOpenMeta = onOpenMeta,
                     onCastClick = onCastClick,
+                    allowCastNameLookup = allowCastNameLookup,
                     onCompanyClick = onCompanyClick,
                     sharedTransitionScope = sharedTransitionScope,
                     animatedVisibilityScope = animatedVisibilityScope,
@@ -2465,6 +2472,7 @@ private fun ConfiguredMetaSections(
     onSeasonLongPress: (Int) -> Unit,
     onOpenMeta: ((MetaPreview) -> Unit)?,
     onCastClick: ((MetaPerson, String?) -> Unit)?,
+    allowCastNameLookup: Boolean = false,
     onCompanyClick: ((MetaCompany, String) -> Unit)?,
     sharedTransitionScope: SharedTransitionScope?,
     animatedVisibilityScope: AnimatedVisibilityScope?,
@@ -2507,6 +2515,7 @@ private fun ConfiguredMetaSections(
                     cast = meta.cast,
                     showHeader = showHeader,
                     horizontalScrollPadding = horizontalScrollPadding,
+                    allowNameLookupClick = allowCastNameLookup,
                     onCastClick = onCastClick,
                     sharedTransitionScope = sharedTransitionScope,
                     animatedVisibilityScope = animatedVisibilityScope,

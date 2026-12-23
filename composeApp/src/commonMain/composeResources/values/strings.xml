@@ -501,7 +501,8 @@
     <string name="compose_search_empty_no_results_title">No results found</string>
     <string name="compose_search_empty_no_search_catalogs_message">Your enabled addons do not support catalog search.</string>
     <string name="compose_search_empty_no_search_catalogs_title">No searchable catalogs</string>
-    <string name="compose_search_placeholder">Search movies, shows...</string>
+    <string name="compose_search_people_section">People</string>
+    <string name="compose_search_placeholder">Search movies, shows, people...</string>
     <string name="compose_search_recent_searches">Recent Searches</string>
     <string name="compose_search_remove_recent_search">Remove recent search</string>
     <string name="compose_settings_category_about">About</string>
@@ -1725,6 +1726,10 @@
     <string name="person_age">(age %1$d)</string>
     <string name="person_born">Born %1$s%2$s</string>
     <string name="person_died">Died %1$s</string>
+    <string name="person_filter_all">All</string>
+    <string name="person_filter_movies">Movies</string>
+    <string name="person_filter_series">Series</string>
+    <string name="person_filter_empty">No titles in this category</string>
     <string name="person_known_for">Known for: %1$s</string>
     <string name="person_latest">Latest</string>
     <string name="person_load_failed">Could not load details for %1$s</string>

@@ -484,4 +484,82 @@ class TmdbMetadataServiceTest {
         assertEquals("Chibi Maruko-chan", titles[57775])
         assertEquals("One Piece", titles[37854])
     }
+
+    @Test
+    fun `buildTmdbUrl percent-encodes spaces and UTF-8 query parameters`() {
+        val url = buildTmdbUrl(
+            endpoint = "search/person",
+            apiKey = "test-key",
+            query = mapOf(
+                "query" to "Penélope Cruz",
+                "language" to "es-MX",
+            ),
+        )
+
+        assertTrue(url.startsWith("https://api.themoviedb.org/3/search/person?"))
+        assertTrue(url.contains("api_key=test-key"))
+        assertTrue(url.contains("query=Pen%C3%A9lope+Cruz") || url.contains("query=Pen%C3%A9lope%20Cruz"))
+        assertTrue(url.contains("language=es-MX"))
+        assertFalse(url.contains("Penélope Cruz"))
+    }
+
+    @Test
+    fun `mapPersonSearchResults maps fields deduplicates filters invalid ids resolves cjk and limits`() {
+        val items = listOf(
+            TmdbPersonSearchItem(id = 0, name = "Invalid"),
+            TmdbPersonSearchItem(
+                id = 1,
+                name = "Tom Hanks",
+                profilePath = "/tom.jpg",
+                knownForDepartment = "Acting",
+                knownFor = listOf(TmdbPersonKnownForItem(title = "Forrest Gump", mediaType = "movie")),
+            ),
+            TmdbPersonSearchItem(
+                id = 1,
+                name = "Tom Hanks Duplicate",
+                profilePath = "/dup.jpg",
+            ),
+            TmdbPersonSearchItem(
+                id = 2,
+                name = "田中敦子",
+                originalName = "Atsuko Tanaka",
+                knownForDepartment = "Acting",
+            ),
+            TmdbPersonSearchItem(
+                id = 3,
+                name = "Extra Person",
+                knownForDepartment = "Directing",
+            ),
+        )
+
+        val mapped = mapPersonSearchResults(items, preferredLanguage = "en-US", limit = 2)
+
+        assertEquals(2, mapped.size)
+        assertEquals(1, mapped[0].tmdbId)
+        assertEquals("Tom Hanks", mapped[0].name)
+        assertEquals("Forrest Gump", mapped[0].role)
+        assertEquals("https://image.tmdb.org/t/p/w500/tom.jpg", mapped[0].photo)
+        assertEquals("Acting", mapped[0].knownForDepartment)
+        assertEquals(2, mapped[1].tmdbId)
+        assertEquals("Atsuko Tanaka", mapped[1].name)
+        assertEquals("Acting", mapped[1].role)
+        assertNull(mapped[1].photo)
+    }
+
+    @Test
+    fun `selectBestPersonMatch prefers exact normalized name match with photo then falls back to first`() {
+        val candidates = listOf(
+            MetaPerson(name = "Tom Hanks Jr.", tmdbId = 10, photo = "/jr.jpg"),
+            MetaPerson(name = "Tom Hanks", tmdbId = 20, photo = null),
+            MetaPerson(name = "  tom   hanks ", tmdbId = 31, photo = "/tom.jpg"),
+        )
+
+        assertEquals(31, selectBestPersonMatch("Tom Hanks", candidates)?.tmdbId)
+        assertEquals(
+            10,
+            selectBestPersonMatch("Completely Different", candidates)?.tmdbId,
+        )
+        assertNull(selectBestPersonMatch("Empty", emptyList()))
+        assertNull(selectBestPersonMatch("Invalid", listOf(MetaPerson(name = "No Id", tmdbId = null))))
+    }
 }

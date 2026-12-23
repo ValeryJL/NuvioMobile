@@ -97,6 +97,7 @@ jobs:
       - name: Build signed fullRelease APKs
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.NUVIO_RELEASE_KEYSTORE_BASE64 }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
         run: |
           if [ -z "$RELEASE_KEYSTORE_BASE64" ]; then
             echo "Missing NUVIO_RELEASE_KEYSTORE_BASE64 secret for signed com.nubio.valkery release build" >&2
@@ -184,6 +185,8 @@ jobs:
         run: ./scripts/prepare-ios-dependencies.sh
 
       - name: Compile iOS (appstore)
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
         run: |
           ./gradlew :composeApp:compileKotlinIosSimulatorArm64 \
             -Pnuvio.android.distribution=playstore \
@@ -194,6 +197,8 @@ jobs:
             --stacktrace
 
       - name: Compile iOS (full)
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
         run: |
           ./gradlew :composeApp:compileKotlinIosSimulatorArm64 \
             -Pnuvio.android.distribution=full \

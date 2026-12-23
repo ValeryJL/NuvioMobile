@@ -1,6 +1,7 @@
 package com.nuvio.app.features.search
 
 import com.nuvio.app.features.catalog.CatalogTarget
+import com.nuvio.app.features.details.MetaPerson
 import com.nuvio.app.features.home.MetaPreview
 import com.nuvio.app.features.home.HomeCatalogSection
 
@@ -14,9 +15,13 @@ enum class SearchEmptyStateReason {
 data class SearchUiState(
     val isLoading: Boolean = false,
     val sections: List<HomeCatalogSection> = emptyList(),
+    val people: List<MetaPerson> = emptyList(),
     val emptyStateReason: SearchEmptyStateReason? = null,
     val errorMessage: String? = null,
-)
+) {
+    val hasResults: Boolean
+        get() = sections.isNotEmpty() || people.isNotEmpty()
+}
 
 enum class DiscoverEmptyStateReason {
     NoActiveAddons,
