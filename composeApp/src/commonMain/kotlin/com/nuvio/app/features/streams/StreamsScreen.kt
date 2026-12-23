@@ -1010,7 +1010,8 @@ private fun LazyListScope.streamSection(
                         stream.playableDirectUrl != null ||
                         stream.shouldOpenExternally ||
                         stream.isAddonDebridCandidate ||
-                        stream.isSupportedTorrentDownload()
+                        stream.isSupportedTorrentDownload() ||
+                        stream.needsServerPreparation
                     ) {
                         onStreamLongPress(stream)
                     }

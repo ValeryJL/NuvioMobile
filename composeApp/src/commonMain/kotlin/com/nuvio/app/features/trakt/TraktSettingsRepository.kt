@@ -68,6 +68,7 @@ data class TraktSettingsUiState(
     /** How much of a rewatch has to be on the account before it is offered as next up. */
     /** Where a Simkl playback counts as finished, in percent. */
     val simklWatchedThresholdPercent: Int = SIMKL_WATCHED_THRESHOLD_DEFAULT_PERCENT,
+    val mdbListWatchedThresholdPercent: Int = SIMKL_WATCHED_THRESHOLD_DEFAULT_PERCENT,
     val ratingSource: TrackingProviderId? = null,
     val mirrorTraktToNuvioSync: Boolean = false,
 )
@@ -81,6 +82,7 @@ private data class StoredTraktSettings(
     val simklAnimeIdPreference: String? = null,
     val simklRewatchMode: String? = null,
     val simklWatchedThresholdPercent: Int? = null,
+    val mdbListWatchedThresholdPercent: Int? = null,
     val ratingSource: String? = null,
     val mirrorTraktToNuvioSync: Boolean = false,
 )
@@ -167,6 +169,14 @@ object TraktSettingsRepository {
         persist()
     }
 
+    fun setMdbListWatchedThresholdPercent(percent: Int) {
+        ensureLoaded()
+        val normalized = coerceSimklWatchedThresholdPercent(percent)
+        if (_uiState.value.mdbListWatchedThresholdPercent == normalized) return
+        _uiState.value = _uiState.value.copy(mdbListWatchedThresholdPercent = normalized)
+        persist()
+    }
+
     fun setSimklRewatchMode(mode: SimklRewatchMode) {
         ensureLoaded()
         if (_uiState.value.simklRewatchMode == mode) return
@@ -218,6 +228,9 @@ object TraktSettingsRepository {
                 simklWatchedThresholdPercent = coerceSimklWatchedThresholdPercent(
                     stored.simklWatchedThresholdPercent ?: SIMKL_WATCHED_THRESHOLD_DEFAULT_PERCENT,
                 ),
+                mdbListWatchedThresholdPercent = coerceSimklWatchedThresholdPercent(
+                    stored.mdbListWatchedThresholdPercent ?: SIMKL_WATCHED_THRESHOLD_DEFAULT_PERCENT,
+                ),
                 ratingSource = TrackingProviderId.fromStorage(stored.ratingSource),
                 mirrorTraktToNuvioSync = stored.mirrorTraktToNuvioSync,
             )
@@ -237,6 +250,7 @@ object TraktSettingsRepository {
                     simklAnimeIdPreference = state.simklAnimeIdPreference.name,
                     simklRewatchMode = state.simklRewatchMode.name,
                     simklWatchedThresholdPercent = state.simklWatchedThresholdPercent,
+                    mdbListWatchedThresholdPercent = state.mdbListWatchedThresholdPercent,
                     ratingSource = state.ratingSource?.storageId,
                     mirrorTraktToNuvioSync = state.mirrorTraktToNuvioSync,
                 ),
