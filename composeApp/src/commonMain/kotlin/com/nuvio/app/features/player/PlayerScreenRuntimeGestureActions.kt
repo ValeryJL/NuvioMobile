@@ -212,7 +212,7 @@ internal fun PlayerScreenRuntime.seekBy(offsetMs: Long) {
     lastManualSkipSeekPositions = fromMs to targetMs
     recordPendingSeekTarget(targetMs)
     if (isPartySynced) playerController?.seekTo(targetMs) else playerController?.seekBy(offsetMs)
-    scheduleProgressSyncAfterSeek()
+    scheduleProgressSyncAfterSeek(targetMs)
     publishPartyPlayback(positionMs = targetMs)
     controlsVisible = true
     when {
@@ -248,7 +248,7 @@ internal fun PlayerScreenRuntime.handleDoubleTapSeek(direction: PlayerSeekDirect
     lastManualSkipSeekPositions = currentPositionMs to targetPositionMs
     recordPendingSeekTarget(targetPositionMs)
     playerController?.seekTo(targetPositionMs)
-    scheduleProgressSyncAfterSeek()
+    scheduleProgressSyncAfterSeek(targetPositionMs)
     publishPartyPlayback(positionMs = targetPositionMs)
     showSeekFeedback(direction, nextState.amountMs)
 
@@ -372,7 +372,7 @@ internal fun PlayerScreenRuntime.rememberSurfaceGestureCallbacks(): PlayerSurfac
             lastManualSkipSeekPositions = playbackSnapshot.positionMs to targetPositionMs
             recordPendingSeekTarget(targetPositionMs)
             playerController?.seekTo(targetPositionMs)
-            scheduleProgressSyncAfterSeek()
+            scheduleProgressSyncAfterSeek(targetPositionMs)
             publishPartyPlayback(positionMs = targetPositionMs)
         },
     )

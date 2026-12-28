@@ -1,5 +1,6 @@
 package com.nuvio.app.features.trakt
 
+import com.nuvio.app.core.network.retryAfterDelayMillis
 import com.nuvio.app.features.addons.RawHttpResponse
 import com.nuvio.app.features.addons.httpRequestRaw
 import kotlinx.coroutines.CancellationException
@@ -14,6 +15,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
 private const val TRAKT_BASE_URL = "https://api.trakt.tv"
+private const val TRAKT_ACTIVITIES_URL = "$TRAKT_BASE_URL/sync/last_activities"
 internal const val TRAKT_WATCHED_MAX_RESPONSE_BODY_BYTES = 8 * 1024 * 1024
 private const val TRAKT_WATCHED_MAX_ATTEMPTS = 3
 private const val TRAKT_WATCHED_MAX_RETRY_DELAY_MS = 60_000L
@@ -57,21 +59,29 @@ internal class TraktWatchedPageClient(
                 return@repeat
             }
             if (response.status in 200..299) return response
+            val retryAfter = response.headers.entries
+                .firstOrNull { (name, _) -> name.equals("retry-after", ignoreCase = true) }
+                ?.value
+            if (url == TRAKT_ACTIVITIES_URL && (response.status == 420 || response.status == 429)) {
+                // Defer the next sync instead of sleeping and retrying while holding the snapshot lock.
+                val delayMs = retryAfterDelayMillis(
+                    retryAfterHeader = retryAfter,
+                    nowEpochMs = TraktPlatformClock.nowEpochMs(),
+                    fallbackDelayMs = TRAKT_AUTOMATIC_REFRESH_INTERVAL_MS,
+                )
+                throw TraktActivityRateLimit(response.status, delayMs.coerceAtLeast(TRAKT_ERROR_RETRY_INTERVAL_MS))
+            }
             if (!isTransientTraktWatchedStatus(response.status) || attempt == TRAKT_WATCHED_MAX_ATTEMPTS - 1) {
                 throw TraktWatchedHttpException(response.status)
             }
-            sleep(
-                traktWatchedRetryDelayMs(
-                    attempt = attempt,
-                    retryAfterSeconds = response.headers.entries
-                        .firstOrNull { (name, _) -> name.equals("retry-after", ignoreCase = true) }
-                        ?.value,
-                ),
-            )
+            sleep(traktWatchedRetryDelayMs(attempt, retryAfter))
         }
         throw (lastError ?: IllegalStateException("Trakt watched request exhausted without a response"))
     }
 }
+
+internal class TraktActivityRateLimit(status: Int, val retryAfterMs: Long) :
+    Exception("Trakt activity check failed: $status")
 
 internal class TraktWatchedHttpException(
     val status: Int,
@@ -115,7 +125,7 @@ internal class TraktApiSyncRemote(
     private val requestPermits = Semaphore(MAX_CONCURRENT_REQUESTS)
 
     override suspend fun fetchActivities(): TraktSyncActivities {
-        val response = get("$TRAKT_BASE_URL/sync/last_activities", requireHeaders())
+        val response = get(TRAKT_ACTIVITIES_URL, requireHeaders())
         return json.decodeFromString<TraktLastActivitiesDto>(response.body).toSyncActivities()
     }
 

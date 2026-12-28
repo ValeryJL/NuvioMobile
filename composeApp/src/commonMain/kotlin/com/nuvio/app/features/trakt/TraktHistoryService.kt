@@ -52,9 +52,11 @@ internal object TraktHistoryService {
     }
 
     suspend fun addToHistoryWithResult(items: Collection<WatchedItem>): Boolean {
-        val targets = resolveTargets(items)
-        if (targets.size < items.size) TraktSyncRepository.refreshAsync(TrackingRefreshIntent.INVALIDATED)
-        if (targets.isEmpty()) return false
+        val resolved = resolveTargets(items)
+        if (resolved.size < items.size) TraktSyncRepository.refreshAsync(TrackingRefreshIntent.INVALIDATED)
+        if (resolved.isEmpty()) return false
+        val targets = if (items.size > 1) resolved.withoutWatchedEpisodes() else resolved
+        if (targets.isEmpty()) return true
         val body = json.encodeToString(TraktHistoryRequestDto.from(targets, withWatchedAt = true))
         val response = postWithRetry("/sync/history", body) ?: return false
         val result = response.decode<TraktHistoryResultDto>()
@@ -203,6 +205,17 @@ internal object TraktHistoryService {
             delay(traktWatchedRetryDelayMs(attempt = attempt - 1, retryAfterSeconds = retryAfter))
         }
         return null
+    }
+
+    private suspend fun List<TraktHistoryTarget>.withoutWatchedEpisodes(): List<TraktHistoryTarget> {
+        TraktSyncRepository.refresh(TrackingRefreshIntent.AUTOMATIC)
+        val shows = TraktSyncRepository.state.value.snapshot.watchedShows
+        val watched = map { it.media.ids }.distinct().associateWith { ids ->
+            shows.filter { it.media.ids.matches(ids) }.singleOrNull()
+        }
+        return filterNot { target ->
+            target.episode?.let { (season, number) -> watched[target.media.ids]?.hasWatched(season, number) } == true
+        }
     }
 
     private suspend fun resolveTargets(items: Collection<WatchedItem>): List<TraktHistoryTarget> =

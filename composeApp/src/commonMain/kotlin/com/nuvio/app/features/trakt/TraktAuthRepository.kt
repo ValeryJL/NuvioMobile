@@ -118,6 +118,11 @@ object TraktAuthRepository : TrackingAuthProvider {
 
     private fun usesPkce(): Boolean = TraktConfig.CLIENT_SECRET.isBlank()
 
+    internal fun currentAccountKey(): String? {
+        val state = authState
+        return state.userSlug?.takeIf(String::isNotBlank) ?: state.username?.takeIf(String::isNotBlank)
+    }
+
     fun hasRequiredCredentials(): Boolean =
         TraktConfig.CLIENT_ID.isNotBlank()
 
