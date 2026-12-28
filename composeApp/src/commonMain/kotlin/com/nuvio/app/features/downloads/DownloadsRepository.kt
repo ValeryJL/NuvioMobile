@@ -37,6 +37,9 @@ object DownloadsRepository {
     private val _hasUnseenCompleted = MutableStateFlow(false)
     val hasUnseenCompleted: StateFlow<Boolean> = _hasUnseenCompleted.asStateFlow()
 
+    private val _subtitleSearchingIds = MutableStateFlow<Set<String>>(emptySet())
+    val subtitleSearchingIds: StateFlow<Set<String>> = _subtitleSearchingIds.asStateFlow()
+
     private val activeHandles = mutableMapOf<String, DownloadsTaskHandle>()
     private val watchdogLock = SynchronizedObject()
     private val watchdogScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -129,6 +132,53 @@ object DownloadsRepository {
         }
 
         return resolvedUri
+    }
+
+    internal suspend fun fetchSubtitlesForDownload(downloadId: String): DownloadSubtitleSearchResult? {
+        ensureLoaded()
+        val item = _uiState.value.items.firstOrNull { it.id == downloadId } ?: return null
+        val localUri = playableLocalFileUri(item) ?: return null
+        var claimed = false
+        _subtitleSearchingIds.update { current ->
+            if (downloadId in current) {
+                current
+            } else {
+                claimed = true
+                current + downloadId
+            }
+        }
+        if (!claimed) return null
+        return try {
+            DownloadSubtitles.searchNow(item, localUri)
+        } finally {
+            _subtitleSearchingIds.update { it - downloadId }
+        }
+    }
+
+    internal suspend fun fetchSubtitlesForShow(parentMetaId: String): BatchSubtitleSearchResult {
+        ensureLoaded()
+        val episodes = _uiState.value.items
+            .filter { it.isEpisode && it.parentMetaId == parentMetaId && it.status == DownloadStatus.Completed }
+            .sortedForSeriesDownloads()
+        var updatedEpisodes = 0
+        var addedSubtitles = 0
+        var hadErrors = false
+        for (episode in episodes) {
+            val result = fetchSubtitlesForDownload(episode.id) ?: continue
+            if (result.addedCount > 0) {
+                updatedEpisodes += 1
+                addedSubtitles += result.addedCount
+            }
+            if (result.hadErrors) {
+                hadErrors = true
+            }
+        }
+        return BatchSubtitleSearchResult(
+            episodeCount = episodes.size,
+            updatedEpisodes = updatedEpisodes,
+            addedSubtitles = addedSubtitles,
+            hadErrors = hadErrors,
+        )
     }
 
     fun enqueueFromStream(
@@ -871,6 +921,13 @@ internal data class BatchDownloadEnqueueSummary(
     val queuedCount: Int,
     val failedCount: Int,
     val insufficientStorageCount: Int = 0,
+)
+
+internal data class BatchSubtitleSearchResult(
+    val episodeCount: Int,
+    val updatedEpisodes: Int,
+    val addedSubtitles: Int,
+    val hadErrors: Boolean,
 )
 
 internal fun hasSufficientStorageForNewDownload(

@@ -16,6 +16,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -47,12 +48,16 @@ import nuvio.composeapp.generated.resources.downloads_episodes
 import nuvio.composeapp.generated.resources.downloads_failed_count
 import nuvio.composeapp.generated.resources.downloads_paused_count
 import nuvio.composeapp.generated.resources.downloads_queued_count
+import nuvio.composeapp.generated.resources.downloads_search_subtitles
+import nuvio.composeapp.generated.resources.downloads_searching_subtitles
 import nuvio.composeapp.generated.resources.downloads_speed
 import nuvio.composeapp.generated.resources.downloads_status_downloading
 import nuvio.composeapp.generated.resources.downloads_status_failed
 import nuvio.composeapp.generated.resources.downloads_status_paused
 import nuvio.composeapp.generated.resources.downloads_status_queued
 import nuvio.composeapp.generated.resources.downloads_status_waiting_wifi
+import nuvio.composeapp.generated.resources.downloads_subtitles_count
+import nuvio.composeapp.generated.resources.downloads_subtitles_none
 import nuvio.composeapp.generated.resources.downloads_torrent_waiting
 import nuvio.composeapp.generated.resources.episodes_cd_watched
 import nuvio.composeapp.generated.resources.home_continue_watching_watched
@@ -126,6 +131,9 @@ internal fun ActiveDownloadRow(
 internal fun DownloadedMovieRow(
     item: DownloadItem,
     watchStatus: DownloadWatchStatus,
+    subtitleCount: Int? = null,
+    isSearchingSubtitles: Boolean = false,
+    onSearchSubtitles: (() -> Unit)? = null,
     onPlay: () -> Unit,
     onOpenActions: () -> Unit,
 ) {
@@ -134,9 +142,10 @@ internal fun DownloadedMovieRow(
             DownloadPoster(item = item)
         },
         title = item.title,
-        subtitle = listOf(
+        subtitle = listOfNotNull(
             stringResource(Res.string.media_movie),
             formatBytes(item.sizeOnDiskBytes),
+            subtitleStatusText(subtitleCount = subtitleCount, isSearching = isSearchingSubtitles),
         ).joinToString(DownloadTextSeparator),
         onClick = onPlay,
         onLongClick = onOpenActions,
@@ -144,7 +153,15 @@ internal fun DownloadedMovieRow(
             watchStatusText(watchStatus)?.let { StatusText(text = it) }
         },
         trailing = {
-            MoreActionsButton(onClick = onOpenActions)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (onSearchSubtitles != null) {
+                    SearchSubtitlesButton(
+                        isSearching = isSearchingSubtitles,
+                        onClick = onSearchSubtitles,
+                    )
+                }
+                MoreActionsButton(onClick = onOpenActions)
+            }
         },
     )
 }
@@ -216,6 +233,9 @@ internal fun DownloadedShowRow(
 internal fun DownloadedEpisodeRow(
     item: DownloadItem,
     watchStatus: DownloadWatchStatus,
+    subtitleCount: Int? = null,
+    isSearchingSubtitles: Boolean = false,
+    onSearchSubtitles: (() -> Unit)? = null,
     onPlay: () -> Unit,
     onOpenActions: () -> Unit,
 ) {
@@ -229,12 +249,21 @@ internal fun DownloadedEpisodeRow(
         title = item.episodeDisplayTitle(),
         subtitle = listOfNotNull(
             formatBytes(item.sizeOnDiskBytes),
+            subtitleStatusText(subtitleCount = subtitleCount, isSearching = isSearchingSubtitles),
             watchStatusText(watchStatus),
         ).joinToString(DownloadTextSeparator),
         onClick = onPlay,
         onLongClick = onOpenActions,
         trailing = {
-            MoreActionsButton(onClick = onOpenActions)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (onSearchSubtitles != null) {
+                    SearchSubtitlesButton(
+                        isSearching = isSearchingSubtitles,
+                        onClick = onSearchSubtitles,
+                    )
+                }
+                MoreActionsButton(onClick = onOpenActions)
+            }
         },
     )
 }
@@ -365,6 +394,40 @@ private fun TransferButton(
             }
         }
     }
+}
+
+@Composable
+private fun SearchSubtitlesButton(
+    isSearching: Boolean,
+    onClick: () -> Unit,
+) {
+    val tokens = MaterialTheme.nuvio
+    IconButton(onClick = onClick, enabled = !isSearching) {
+        if (isSearching) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(NuvioTokens.Icon.sm),
+                strokeWidth = NuvioTokens.Space.s2,
+                color = tokens.colors.textSecondary,
+            )
+        } else {
+            Icon(
+                imageVector = Icons.Rounded.Subtitles,
+                contentDescription = stringResource(Res.string.downloads_search_subtitles),
+                tint = tokens.colors.textSecondary,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun subtitleStatusText(
+    subtitleCount: Int?,
+    isSearching: Boolean,
+): String? = when {
+    isSearching -> stringResource(Res.string.downloads_searching_subtitles)
+    subtitleCount == null -> null
+    subtitleCount > 0 -> pluralStringResource(Res.plurals.downloads_subtitles_count, subtitleCount, subtitleCount)
+    else -> stringResource(Res.string.downloads_subtitles_none)
 }
 
 @Composable

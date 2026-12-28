@@ -2692,4 +2692,18 @@
     <string name="settings_security_save_action">Guardar</string>
     <string name="player_android_libmpv_output_gpu_next_desc">Renderer libmpv moderno con procesamiento de mayor calidad.</string>
     <string name="player_android_libmpv_output_gpu_desc">Renderer de compatibilidad para dispositivos con problemas con GPU next.</string>
+    <string name="downloads_search_subtitles">Buscar subtítulos</string>
+    <string name="downloads_searching_subtitles">Buscando subtítulos...</string>
+    <string name="downloads_search_show_subtitles">Buscar subtítulos para todos los capítulos</string>
+    <plurals name="downloads_subtitles_count">
+        <item quantity="one">%1$d sub</item>
+        <item quantity="other">%1$d subs</item>
+    </plurals>
+    <string name="downloads_subtitles_none">Sin subs</string>
+    <string name="downloads_subtitles_search_added">Se guardaron %1$d subtítulo(s) nuevo(s) (%2$d en total)</string>
+    <string name="downloads_subtitles_search_already_saved">No se encontraron subtítulos nuevos (%1$d guardados)</string>
+    <string name="downloads_subtitles_search_empty">No se encontraron subtítulos para esta descarga</string>
+    <string name="downloads_subtitles_search_failed">No se pudo conectar con los addons de subtítulos</string>
+    <string name="downloads_subtitles_show_search_added">Se guardaron %1$d subtítulo(s) nuevo(s) en %2$d capítulo(s)</string>
+    <string name="downloads_subtitles_show_search_none">No se encontraron subtítulos nuevos para estos capítulos</string>
 </resources>

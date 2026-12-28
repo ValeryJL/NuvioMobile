@@ -12,6 +12,7 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -38,6 +39,8 @@ import nuvio.composeapp.generated.resources.action_retry
 import nuvio.composeapp.generated.resources.compose_action_pause
 import nuvio.composeapp.generated.resources.cw_action_go_to_details
 import nuvio.composeapp.generated.resources.downloads_restart_background
+import nuvio.composeapp.generated.resources.downloads_search_subtitles
+import nuvio.composeapp.generated.resources.downloads_searching_subtitles
 import nuvio.composeapp.generated.resources.downloads_start_now
 import org.jetbrains.compose.resources.stringResource
 
@@ -46,6 +49,9 @@ import org.jetbrains.compose.resources.stringResource
 internal fun DownloadActionSheet(
     item: DownloadItem?,
     watchStatus: DownloadWatchStatus,
+    subtitleCount: Int? = null,
+    isSearchingSubtitles: Boolean = false,
+    onSearchSubtitles: (() -> Unit)? = null,
     onDismiss: () -> Unit,
     onPlay: () -> Unit,
     onToggleTransfer: () -> Unit,
@@ -79,7 +85,12 @@ internal fun DownloadActionSheet(
                 .fillMaxWidth()
                 .padding(bottom = nuvioSafeBottomPadding(tokens.spacing.screenHorizontal)),
         ) {
-            DownloadSheetHeader(item = item, watchStatus = watchStatus)
+            DownloadSheetHeader(
+                item = item,
+                watchStatus = watchStatus,
+                subtitleCount = subtitleCount,
+                isSearchingSubtitles = isSearchingSubtitles,
+            )
             NuvioBottomSheetDivider()
             when (item.status) {
                 DownloadStatus.Completed -> NuvioBottomSheetActionRow(
@@ -128,6 +139,23 @@ internal fun DownloadActionSheet(
                     onClick = { dismissAfter(onToggleTransfer) },
                 )
             }
+            if (onSearchSubtitles != null) {
+                NuvioBottomSheetActionRow(
+                    icon = Icons.Rounded.Subtitles,
+                    title = stringResource(
+                        if (isSearchingSubtitles) {
+                            Res.string.downloads_searching_subtitles
+                        } else {
+                            Res.string.downloads_search_subtitles
+                        },
+                    ),
+                    onClick = {
+                        if (!isSearchingSubtitles) {
+                            dismissAfter(onSearchSubtitles)
+                        }
+                    },
+                )
+            }
             NuvioBottomSheetActionRow(
                 icon = Icons.Rounded.Info,
                 title = stringResource(Res.string.cw_action_go_to_details),
@@ -146,6 +174,8 @@ internal fun DownloadActionSheet(
 private fun DownloadSheetHeader(
     item: DownloadItem,
     watchStatus: DownloadWatchStatus,
+    subtitleCount: Int?,
+    isSearchingSubtitles: Boolean,
 ) {
     val tokens = MaterialTheme.nuvio
     Row(
@@ -180,6 +210,7 @@ private fun DownloadSheetHeader(
                 text = listOfNotNull(
                     formatBytes(item.sizeOnDiskBytes).takeIf { item.sizeOnDiskBytes > 0L },
                     item.providerName.takeIf { it.isNotBlank() },
+                    subtitleStatusText(subtitleCount = subtitleCount, isSearching = isSearchingSubtitles),
                 ).joinToString(DownloadTextSeparator),
                 style = MaterialTheme.nuvioTypeScale.bodySm,
                 color = tokens.colors.textMuted,

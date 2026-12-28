@@ -13,6 +13,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Subtitles
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -22,6 +24,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -47,6 +50,7 @@ import com.nuvio.app.core.ui.nuvioTypeScale
 import com.nuvio.app.features.watched.WatchedRepository
 import com.nuvio.app.features.watchprogress.WatchProgressRepository
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import nuvio.composeapp.generated.resources.Res
 import nuvio.composeapp.generated.resources.action_cancel
 import nuvio.composeapp.generated.resources.action_delete
@@ -64,13 +68,21 @@ import nuvio.composeapp.generated.resources.downloads_open_directory
 import nuvio.composeapp.generated.resources.downloads_open_directory_failed
 import nuvio.composeapp.generated.resources.downloads_pause_all
 import nuvio.composeapp.generated.resources.downloads_resume_all
+import nuvio.composeapp.generated.resources.downloads_search_show_subtitles
 import nuvio.composeapp.generated.resources.downloads_section_active
 import nuvio.composeapp.generated.resources.downloads_section_downloaded
 import nuvio.composeapp.generated.resources.downloads_show_downloads
+import nuvio.composeapp.generated.resources.downloads_subtitles_search_added
+import nuvio.composeapp.generated.resources.downloads_subtitles_search_already_saved
+import nuvio.composeapp.generated.resources.downloads_subtitles_search_empty
+import nuvio.composeapp.generated.resources.downloads_subtitles_search_failed
+import nuvio.composeapp.generated.resources.downloads_subtitles_show_search_added
+import nuvio.composeapp.generated.resources.downloads_subtitles_show_search_none
 import nuvio.composeapp.generated.resources.downloads_titles
 import nuvio.composeapp.generated.resources.downloads_watched_count
 import nuvio.composeapp.generated.resources.episodes_season
 import nuvio.composeapp.generated.resources.episodes_specials
+import org.jetbrains.compose.resources.getString
 import org.jetbrains.compose.resources.pluralStringResource
 import org.jetbrains.compose.resources.stringResource
 
@@ -131,6 +143,15 @@ fun DownloadsScreen(
     }
     val waitingForWifi = wifiOnly && !isUnmeteredNetwork
 
+    val subtitleRevision by DownloadSubtitles.revision.collectAsStateWithLifecycle()
+    val subtitleSearchingIds by DownloadsRepository.subtitleSearchingIds.collectAsStateWithLifecycle()
+    val subtitleScope = rememberCoroutineScope()
+    val subtitleCountById = remember(uiState.items, subtitleRevision) {
+        uiState.items
+            .asSequence()
+            .filter { it.status == DownloadStatus.Completed }
+            .associate { item -> item.id to DownloadSubtitles.summary(item.localFileUri).trackCount }
+    }
     var selectedShowId by rememberSaveable(initialShowId) { mutableStateOf(initialShowId) }
     var actionsItemId by rememberSaveable { mutableStateOf<String?>(null) }
     var deleteItemId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -145,6 +166,26 @@ fun DownloadsScreen(
         }
     }
     val onOpenActions: (DownloadItem) -> Unit = { actionsItemId = it.id }
+    val onSearchSubtitlesForItem: (DownloadItem) -> Unit = { target ->
+        if (target.id !in subtitleSearchingIds) {
+            subtitleScope.launch {
+                val result = DownloadsRepository.fetchSubtitlesForDownload(target.id) ?: return@launch
+                val message = when {
+                    result.addedCount > 0 -> getString(Res.string.downloads_subtitles_search_added, result.addedCount, result.totalCount)
+                    result.hadErrors && result.totalCount == 0 -> getString(Res.string.downloads_subtitles_search_failed)
+                    result.totalCount > 0 -> getString(Res.string.downloads_subtitles_search_already_saved, result.totalCount)
+                    else -> getString(Res.string.downloads_subtitles_search_empty)
+                }
+                NuvioToastController.show(message)
+            }
+        }
+    }
+    val selectedShowCompletedEpisodes = remember(selectedShowId, uiState.items) {
+        selectedShowId?.let { showId ->
+            uiState.items.filter { it.isEpisode && it.parentMetaId == showId && it.status == DownloadStatus.Completed }
+        }.orEmpty()
+    }
+    val isSearchingShowSubtitles = selectedShowCompletedEpisodes.any { it.id in subtitleSearchingIds }
 
     PlatformBackHandler(enabled = selectedShowId != null && onBackFromShow == null) {
         selectedShowId = null
@@ -166,6 +207,39 @@ fun DownloadsScreen(
                     }
                 },
                 actions = {
+                    val activeShowId = selectedShowId
+                    if (activeShowId != null && selectedShowCompletedEpisodes.isNotEmpty()) {
+                        IconButton(
+                            enabled = !isSearchingShowSubtitles,
+                            onClick = {
+                                subtitleScope.launch {
+                                    val result = DownloadsRepository.fetchSubtitlesForShow(activeShowId)
+                                    val message = when {
+                                        result.addedSubtitles > 0 -> getString(
+                                            Res.string.downloads_subtitles_show_search_added,
+                                            result.addedSubtitles,
+                                            result.updatedEpisodes,
+                                        )
+                                        result.hadErrors -> getString(Res.string.downloads_subtitles_search_failed)
+                                        else -> getString(Res.string.downloads_subtitles_show_search_none)
+                                    }
+                                    NuvioToastController.show(message)
+                                }
+                            },
+                        ) {
+                            if (isSearchingShowSubtitles) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(NuvioTokens.Icon.sm),
+                                    strokeWidth = NuvioTokens.Space.s2,
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Subtitles,
+                                    contentDescription = stringResource(Res.string.downloads_search_show_subtitles),
+                                )
+                            }
+                        }
+                    }
                     IconButton(
                         onClick = {
                             if (!DownloadsPlatformDownloader.openDownloadsDirectory()) {
@@ -200,6 +274,9 @@ fun DownloadsScreen(
                     onNavigateToShow?.invoke(item.parentMetaId, item.title) ?: run { selectedShowId = item.parentMetaId }
                 },
                 onOpenActions = onOpenActions,
+                subtitleCountById = subtitleCountById,
+                subtitleSearchingIds = subtitleSearchingIds,
+                onSearchSubtitles = onSearchSubtitlesForItem,
             )
         } else {
             downloadsShowContent(
@@ -211,6 +288,9 @@ fun DownloadsScreen(
                 waitingForWifi = waitingForWifi,
                 onPlay = onOpenDownload,
                 onOpenActions = onOpenActions,
+                subtitleCountById = subtitleCountById,
+                subtitleSearchingIds = subtitleSearchingIds,
+                onSearchSubtitles = onSearchSubtitlesForItem,
             )
         }
     }
@@ -219,6 +299,11 @@ fun DownloadsScreen(
     DownloadActionSheet(
         item = actionsItem,
         watchStatus = actionsItem?.let(watchStatusOf) ?: DownloadWatchStatus(),
+        subtitleCount = actionsItem?.takeIf { it.status == DownloadStatus.Completed }?.let { subtitleCountById[it.id] },
+        isSearchingSubtitles = actionsItem?.id in subtitleSearchingIds,
+        onSearchSubtitles = actionsItem?.takeIf { it.status == DownloadStatus.Completed }?.let { completed ->
+            { onSearchSubtitlesForItem(completed) }
+        },
         onDismiss = { actionsItemId = null },
         onPlay = { actionsItem?.let(onOpenDownload) },
         onToggleTransfer = { actionsItem?.toggleTransfer() },
@@ -283,6 +368,9 @@ private fun LazyListScope.downloadsRootContent(
     onPlay: (DownloadItem) -> Unit,
     onOpenShow: (DownloadItem) -> Unit,
     onOpenActions: (DownloadItem) -> Unit,
+    subtitleCountById: Map<String, Int>,
+    subtitleSearchingIds: Set<String>,
+    onSearchSubtitles: (DownloadItem) -> Unit,
 ) {
     if (needsBatteryExemption) {
         item(key = "battery-optimization-banner") {
@@ -361,6 +449,9 @@ private fun LazyListScope.downloadsRootContent(
                 is DownloadsRootEntry.Movie -> DownloadedMovieRow(
                     item = entry.item,
                     watchStatus = watchStatusOf(entry.item),
+                    subtitleCount = subtitleCountById[entry.item.id],
+                    isSearchingSubtitles = entry.item.id in subtitleSearchingIds,
+                    onSearchSubtitles = { onSearchSubtitles(entry.item) },
                     onPlay = { onPlay(entry.item) },
                     onOpenActions = { onOpenActions(entry.item) },
                 )
@@ -391,6 +482,9 @@ private fun LazyListScope.downloadsShowContent(
     waitingForWifi: Boolean,
     onPlay: (DownloadItem) -> Unit,
     onOpenActions: (DownloadItem) -> Unit,
+    subtitleCountById: Map<String, Int>,
+    subtitleSearchingIds: Set<String>,
+    onSearchSubtitles: (DownloadItem) -> Unit,
 ) {
     if (episodes.isEmpty()) {
         item(key = "empty") {
@@ -433,6 +527,9 @@ private fun LazyListScope.downloadsShowContent(
                     DownloadedEpisodeRow(
                         item = item,
                         watchStatus = watchStatusOf(item),
+                        subtitleCount = subtitleCountById[item.id],
+                        isSearchingSubtitles = item.id in subtitleSearchingIds,
+                        onSearchSubtitles = { onSearchSubtitles(item) },
                         onPlay = { onPlay(item) },
                         onOpenActions = { onOpenActions(item) },
                     )

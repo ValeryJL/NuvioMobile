@@ -213,5 +213,91 @@ class DownloadSubtitlesTest {
         assertTrue(decodedLegacy.sourceSubtitles.isEmpty())
     }
 
+    @Test
+    fun rejectsJsonOnlyAcceptAndRetriesOnHttp429(): Unit = runBlocking {
+        var attempts = 0
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val accept = request.getHeader("Accept").orEmpty()
+                    if (accept.contains("application/json", ignoreCase = true)) {
+                        return MockResponse().setResponseCode(406)
+                    }
+                    attempts += 1
+                    return if (attempts == 1) {
+                        MockResponse().setResponseCode(429).setHeader("Retry-After", "0")
+                    } else {
+                        MockResponse().setBody(srt)
+                    }
+                }
+            }
+            val video = File(temporary.newFolder(), "retry.mkv")
+            try {
+                DownloadSubtitles.liveAddonRequestsProvider = { _, _, _ -> emptyList() }
+                DownloadSubtitles.openSubtitlesFallbackManifestUrl = ""
+                DownloadSubtitles.prepare(
+                    downloadItem().copy(sourceSubtitles = listOf(StreamSubtitle(server.url("/sub.srt").toString(), "es", "Spanish"))),
+                    video.toURI().toString(),
+                )
+            } finally {
+                DownloadSubtitles.resetSeamsForTesting()
+            }
+            assertEquals(2, attempts)
+            assertEquals(listOf("es"), DownloadSubtitles.localSubtitles(video.toURI().toString()).map { it.language })
+        }
+    }
+
+    @Test
+    fun failedAddonDoesNotLockManifestAndLocalHashPassQueriesImdbFallback(): Unit = runBlocking {
+        val requests = Collections.synchronizedList(mutableListOf<String>())
+        var addonOnline = false
+        MockWebServer().use { server ->
+            val subUrl = server.url("/es.srt").toString()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    requests += request.path.orEmpty()
+                    return when {
+                        request.path?.startsWith("/subtitles/movie/tt7654321") == true ->
+                            if (addonOnline) MockResponse().setBody("""{"subtitles":[{"id":"es","url":"$subUrl","lang":"spa"}]}""")
+                            else MockResponse().setResponseCode(503)
+                        request.path == "/es.srt" -> MockResponse().setBody(srt)
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+            }
+            val video = File(temporary.newFolder(), "hashed.mkv").apply {
+                writeBytes(ByteArray(131_072) { (it % 251).toByte() })
+            }
+            val beforeRevision = DownloadSubtitles.revision.value
+            val item = downloadItem().copy(
+                videoId = "tmdb:999",
+                subtitleRequests = emptyList(),
+                sourceSubtitles = emptyList(),
+            )
+            try {
+                DownloadSubtitles.liveAddonRequestsProvider = { _, _, _ -> emptyList() }
+                DownloadSubtitles.imdbIdResolver = { id, _ -> if (id == 999) "tt7654321" else null }
+                DownloadSubtitles.openSubtitlesFallbackManifestUrl = server.url("/manifest.json").toString()
+
+                // First pass fails; manifest must stay incomplete.
+                DownloadSubtitles.prepare(item, video.toURI().toString())
+                assertEquals(0, DownloadSubtitles.summary(video.toURI().toString()).trackCount)
+
+                // Addon recovers; post-download hash pass and searchNow both work.
+                addonOnline = true
+                DownloadSubtitles.prepare(item, video.toURI().toString(), allowLocalHashPass = true)
+                assertTrue(requests.any { it.contains("videoHash=") && it.contains("videoSize=131072") })
+                assertEquals(1, DownloadSubtitles.summary(video.toURI().toString()).trackCount)
+                assertTrue(DownloadSubtitles.revision.value > beforeRevision)
+
+                val searchResult = DownloadSubtitles.searchNow(item, video.toURI().toString())
+                assertEquals(0, searchResult.addedCount)
+                assertEquals(1, searchResult.totalCount)
+            } finally {
+                DownloadSubtitles.resetSeamsForTesting()
+            }
+        }
+    }
+
     private val srt = "1\n00:00:01,000 --> 00:00:02,000\nHello\n"
 }

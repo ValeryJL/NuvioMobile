@@ -25,6 +25,8 @@ internal actual class DownloadSubtitleStorage actual constructor(localVideoUri: 
         path(fileName).takeIf { NSFileManager.defaultManager.fileExistsAtPath(it) }
             ?.let { NSURL.fileURLWithPath(it).absoluteString }
 
+    actual fun computeLocalVideoHash(): LocalVideoHash? = null
+
     actual fun remove() {
         NSFileManager.defaultManager.removeItemAtPath(directory, null)
     }

@@ -411,10 +411,17 @@ internal class AndroidDownloadScheduler(
                 )
             }
             currentCoroutineContext().ensureActive()
+            if (!isActive(transfer)) return@withLock false
+            if (partial != destination && !partial.renameTo(destination)) {
+                throw IOException("Could not finalize the downloaded file")
+            }
+            try {
+                DownloadSubtitles.prepare(transfer.item, destination.toURI().toString(), allowLocalHashPass = true)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+            }
             updateActive(transfer) { current ->
-                if (partial != destination && !partial.renameTo(destination)) {
-                    throw IOException("Could not finalize the downloaded file")
-                }
                 val bytes = destination.length()
                 current.copy(item = current.item.copy(
                     status = DownloadStatus.Completed,

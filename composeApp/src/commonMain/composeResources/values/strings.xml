@@ -2838,4 +2838,18 @@
     </plurals>
     <string name="player_android_libmpv_output_gpu_next_desc">Modern libmpv renderer with higher quality processing.</string>
     <string name="player_android_libmpv_output_gpu_desc">Compatibility renderer for devices that have issues with GPU next.</string>
+    <string name="downloads_search_subtitles">Search subtitles</string>
+    <string name="downloads_searching_subtitles">Searching subtitles...</string>
+    <string name="downloads_search_show_subtitles">Search subtitles for all episodes</string>
+    <plurals name="downloads_subtitles_count">
+        <item quantity="one">%1$d sub</item>
+        <item quantity="other">%1$d subs</item>
+    </plurals>
+    <string name="downloads_subtitles_none">No subs</string>
+    <string name="downloads_subtitles_search_added">Saved %1$d new subtitle(s) (%2$d total)</string>
+    <string name="downloads_subtitles_search_already_saved">No new subtitles found (%1$d saved)</string>
+    <string name="downloads_subtitles_search_empty">No subtitles found for this download</string>
+    <string name="downloads_subtitles_search_failed">Could not reach subtitle sources right now</string>
+    <string name="downloads_subtitles_show_search_added">Saved %1$d new subtitle(s) across %2$d episode(s)</string>
+    <string name="downloads_subtitles_show_search_none">No new subtitles found for these episodes</string>
 </resources>
