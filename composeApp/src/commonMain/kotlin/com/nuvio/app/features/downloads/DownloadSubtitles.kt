@@ -494,14 +494,12 @@ internal object DownloadSubtitles {
 
     private suspend fun awaitEnabledAddonsIfRefreshing() {
         try {
-            withContext(Dispatchers.Main.immediate) {
-                AddonRepository.initialize()
-                val current = AddonRepository.uiState.value.addons.enabledAddons()
-                if (current.none { it.manifest == null && it.isRefreshing }) return@withContext
-                withTimeoutOrNull(ADDON_READY_WAIT_MS) {
-                    AddonRepository.uiState.first { state ->
-                        state.addons.enabledAddons().none { it.manifest == null && it.isRefreshing }
-                    }
+            AddonRepository.initialize()
+            val current = AddonRepository.uiState.value.addons.enabledAddons()
+            if (current.none { it.manifest == null && it.isRefreshing }) return
+            withTimeoutOrNull(ADDON_READY_WAIT_MS) {
+                AddonRepository.uiState.first { state ->
+                    state.addons.enabledAddons().none { it.manifest == null && it.isRefreshing }
                 }
             }
         } catch (error: CancellationException) {
